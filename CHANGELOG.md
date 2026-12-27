@@ -2,6 +2,15 @@
 
 Version to version upgrade notes. Newest first. Upgrades are `git pull` plus a restart; per-project SQLite migrations apply automatically on the next open of each project database.
 
+## 0.27.0 (2026-12-27)
+
+- New `boring-cms backup` and `boring-cms restore`: a full copy of every database and the local media, taken while the server runs. Restore shows what will change first, keeps the current data for undo, and handles schema changes, older versions and another `SECRET_KEY`. `SECRET_KEY` is never copied.
+- New on the content API: `filter[<field>]=`, `sort=` and `include=<relation>`. The MCP `list_entries` tool takes the same options. Requests without them are unchanged.
+- Performance: the first read after a write no longer loads every entry body to build the ETag. One new index, added by an automatic migration.
+- Performance: the response cache no longer empties when reads alternate between collections.
+- Project databases give free space back to the disk when the project is idle.
+- Slow queries now show on the global settings page, and are kept for 30 days.
+
 ## 0.26.0 (2026-11-05)
 
 Upgrade recommended: the first fix below stops an unauthenticated crash. No migration.

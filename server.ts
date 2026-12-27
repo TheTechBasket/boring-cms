@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { loadConfig } from './lib/config.ts';
-import { openCoreDb, ProjectDbManager } from './lib/db.ts';
+import { openCoreDb, ProjectDbManager, recordSlowQuery, listSlowQueries } from './lib/db.ts';
 import {
   userCount,
   getUserByEmail,
@@ -87,6 +87,10 @@ import {
   apiEtag,
   collectionIdBySlug,
   countPublished,
+  listQuery,
+  includeFields,
+  expandRelations,
+  QueryError,
   getPublished,
   slugify,
   uniqueSlug,
@@ -131,13 +135,7 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
   const projectDbs = new ProjectDbManager(config.dataDir, {
     beforeClose: (slug) => { counters.flush(slug); counters.forget(slug); },
     migrationsDir: path.join(migrationsDir, 'project'),
-    onSlowQuery: (dbName, sql, ms) => {
-      try {
-        coreDb.prepare('INSERT INTO slow_queries (db, sql, duration_ms) VALUES (?, ?, ?)').run(dbName, sql, ms);
-      } catch {
-        // best effort
-      }
-    },
+    onSlowQuery: (dbName, sql, ms) => recordSlowQuery(coreDb, dbName, sql, ms),
   });
 
   if (config.forcePasswordReset) {
@@ -862,7 +860,7 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
       const editKey = url.searchParams.get('edit') || '';
       const storageEditName = url.searchParams.get('storage') || '';
       const storageEdit = storageEditName ? storageDetail(storageEditName) : null;
-      html(req, res, 200, globalSettingsPage({ user, projects: listProjects(coreDb), settingKeys: plainSettingKeys(), editKey, storages: listStorageDetails(), storageEdit }));
+      html(req, res, 200, globalSettingsPage({ user, projects: listProjects(coreDb), settingKeys: plainSettingKeys(), editKey, storages: listStorageDetails(), storageEdit, slowQueries: listSlowQueries(coreDb) }));
     }),
   );
 
@@ -1867,11 +1865,35 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
       const ver = contentVersion(db);
       const cid = collectionIdBySlug(db, params.collection, ver);
       if (cid === null) return json(req, res, 404, { error: 'not_found' });
-      const etag = apiEtag(db, cid, config.masterKey);
-      if (inmMatch(req.headers['if-none-match'], etag)) return send(req, res, 304, '', { ETag: etag });
-      const collection = { id: cid };
-      return handler(req, res, params, { db, collection, etag });
+      let etag = apiEtag(db, cid, config.masterKey);
+      try {
+        const q = req.url.includes('?') ? parseApiQuery(db, params.collection, req.url) : null;
+        // An expanded entry changes when its target does, so the tag covers both.
+        if (q?.include.length) {
+          const tags = q.include.map((f) => { const id = collectionIdBySlug(db, f.collection, ver); return id === null ? '' : apiEtag(db, id, config.masterKey); });
+          etag = `"${createHash('sha256').update([etag, ...tags].join()).digest('base64url').slice(0, 16)}"`;
+        }
+        if (inmMatch(req.headers['if-none-match'], etag)) return send(req, res, 304, '', { ETag: etag });
+        const collection = { id: cid };
+        return handler(req, res, params, { db, collection, etag, query: q?.query ?? null, include: q?.include ?? [] });
+      } catch (err) {
+        if (err instanceof QueryError) return json(req, res, 400, { error: 'invalid_query', hint: err.message });
+        throw err;
+      }
     };
+  }
+
+  // filter[<field>]=, sort= and include= on the content routes. The bracket form
+  // keeps field names apart from limit, offset and any stray parameter.
+  function parseApiQuery(db, collectionSlug, url) {
+    const sp = new URL(url, 'http://localhost').searchParams;
+    const filters: [string, string][] = [];
+    for (const [k, v] of sp) { const m = /^filter\[(.+)\]$/.exec(k); if (m) filters.push([m[1], v]); }
+    const sort = sp.get('sort') || '';
+    const include = sp.get('include') || '';
+    if (!filters.length && !sort && !include) return null;
+    const { fields } = counterCollection(db, collectionSlug);
+    return { query: filters.length || sort ? listQuery(fields, { filters, sort }) : null, include: includeFields(fields, include) };
   }
 
   // Per-project limits in requests/min. 0 = disabled. A project with no stored
@@ -2094,22 +2116,23 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
     }
   });
 
-  // Serialized list bodies (and their gzip). Single-entry reads stay uncached: one indexed lookup, and measured slower with a cache. Valid for
-  // one (etag, db.gen) pair: etag covers publish and scheduled go-live, gen
+  // Serialized list bodies (and their gzip). Single-entry reads stay uncached: one indexed lookup, and measured slower with a cache. Keyed by
+  // etag and URL, valid for one db.gen: etag covers scheduled go-live, gen
   // covers every other write that can change output (draft edits move
   // updated_at). Any write drops the lot, so it can never serve stale data.
-  const respCache = new WeakMap<object, { etag: string; gen: number; bytes: number; map: Map<string, { body: string; gz?: Buffer }> }>();
+  const respCache = new WeakMap<object, { gen: number; bytes: number; map: Map<string, { body: string; gz?: Buffer }> }>();
   // ponytail: whole-map reset on overflow, LRU if hot pages keep getting evicted
   const RESP_CACHE_BYTES = 32 * 1024 * 1024; // per db: unbounded pages held 1.2 GB on prod
   function cachedJson(req, res, db, etag, make: () => any) {
     let c = respCache.get(db);
-    if (!c || c.etag !== etag || c.gen !== (db.gen ?? 0) || c.map.size > 500 || c.bytes > RESP_CACHE_BYTES) respCache.set(db, (c = { etag, gen: db.gen ?? 0, bytes: 0, map: new Map() }));
-    let hit = c.map.get(req.url);
+    if (!c || c.gen !== (db.gen ?? 0) || c.map.size > 500 || c.bytes > RESP_CACHE_BYTES) respCache.set(db, (c = { gen: db.gen ?? 0, bytes: 0, map: new Map() }));
+    const cacheKey = etag + req.url;
+    let hit = c.map.get(cacheKey);
     if (!hit) {
       const payload = make();
       if (!payload) return false;
       hit = { body: JSON.stringify(payload) };
-      if (hit.body.length < 1_000_000) { c.map.set(req.url, hit); c.bytes += hit.body.length; }
+      if (hit.body.length < 1_000_000) { c.map.set(cacheKey, hit); c.bytes += hit.body.length; }
     }
     send(req, res, 200, hit.body, { 'Content-Type': 'application/json; charset=utf-8', ETag: etag }, hit);
     return true;
@@ -2271,7 +2294,7 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
   });
 
 
-  router.get('/api/v1/:project/:collection', apiHandler((req, res, params, { db, collection, etag }) => {
+  router.get('/api/v1/:project/:collection', apiHandler((req, res, params, { db, collection, etag, query, include }) => {
     const url = new URL(req.url, 'http://localhost');
     const limit = url.searchParams.get('limit') ?? '50';
     const offset = url.searchParams.get('offset') ?? '0';
@@ -2279,14 +2302,14 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
     if (updatedSince && Number.isNaN(new Date(updatedSince).getTime())) {
       return json(req, res, 400, { error: 'invalid_updated_since', hint: 'ISO 8601 or "YYYY-MM-DD HH:MM:SS" (UTC)' });
     }
-    cachedJson(req, res, db, etag, () => ({ items: listPublished(db, collection.id, { limit, offset, updatedSince }), total: countPublished(db, collection.id, updatedSince) }));
+    cachedJson(req, res, db, etag, () => ({ items: expandRelations(db, listPublished(db, collection.id, { limit, offset, updatedSince, query }), include), total: countPublished(db, collection.id, updatedSince, query) }));
   }));
 
-  router.get('/api/v1/:project/:collection/:entry', apiHandler((req, res, params, { db, collection, etag }) => {
+  router.get('/api/v1/:project/:collection/:entry', apiHandler((req, res, params, { db, collection, etag, include }) => {
     // Same response cache as the list route: repeat single-entry reads skip
     // the SELECT, JSON.stringify and gzip until a write or ETag flip. A miss
     // (404) is never cached, so a scheduled entry going live shows up.
-    if (!cachedJson(req, res, db, etag, () => getPublished(db, collection.id, params.entry))) {
+    if (!cachedJson(req, res, db, etag, () => { const item = getPublished(db, collection.id, params.entry); return item && expandRelations(db, [item], include)[0]; })) {
       json(req, res, 404, { error: 'not_found' });
     }
   }));

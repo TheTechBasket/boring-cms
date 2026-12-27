@@ -866,42 +866,133 @@ export function listScheduled(db, collectionId, { limit = 50 }: any = {}) {
     .map((r) => ({ slug: r.slug, publish_at: isoUtc(r.published_at), updated_at: isoUtc(r.updated_at) }));
 }
 
-function publishedWhere(collectionId, updatedSince) {
+// ---- Filter, sort, include (public list) ---------------------------------
+
+// Bad filter/sort/include from the caller: 400 on REST, a tool error on MCP.
+export class QueryError extends Error {}
+
+const NOT_FILTERABLE = new Set(['markdown', 'json', 'image', 'counter', 'countermap']);
+const jsonPath = (name) => `$."${name}"`;
+
+// filters: [[field, value], ...], ANDed. sort: "field" or "-field". Returns SQL
+// fragments with every name and value bound. An unknown field is an error, so a
+// typo cannot silently return the whole collection.
+// ponytail: json_extract scan per uncached request, expression indexes if a big collection needs it.
+export function listQuery(fields, { filters = [], sort = '' }: { filters?: [string, any][]; sort?: string } = {}) {
+  const where: string[] = [];
+  const args: any[] = [];
+  for (const [name, raw] of filters) {
+    const f = fields.find((x) => x.name === name);
+    if (!f || NOT_FILTERABLE.has(f.type)) throw new QueryError(`Cannot filter by "${name}". Filterable fields: ${fields.filter((x) => !NOT_FILTERABLE.has(x.type)).map((x) => x.name).join(', ') || 'none'}.`);
+    let value: any = String(raw);
+    if (f.type === 'number') {
+      value = Number(raw);
+      if (value === 0 && String(raw).trim() === '' || !Number.isFinite(value)) throw new QueryError(`"${name}" needs a number.`);
+    }
+    if (f.type === 'boolean') {
+      if (value !== 'true' && value !== 'false') throw new QueryError(`"${name}" needs true or false.`);
+      // Entries saved without the field count as false.
+      where.push('coalesce(json_extract(published_data, ?), 0) = ?');
+      args.push(jsonPath(name), value === 'true' ? 1 : 0);
+    } else if (f.type === 'relation') {
+      // json_each reads a single slug and an array of slugs the same way.
+      where.push('EXISTS (SELECT 1 FROM json_each(published_data, ?) AS j WHERE j.value = ?)');
+      args.push(jsonPath(name), value);
+    } else {
+      where.push('json_extract(published_data, ?) = ?');
+      args.push(jsonPath(name), value);
+    }
+  }
+  let order = 'published_at DESC, id';
+  const orderArgs: any[] = [];
+  if (sort) {
+    const desc = sort.startsWith('-');
+    const name = desc ? sort.slice(1) : sort;
+    const dir = desc ? 'DESC' : 'ASC';
+    // Same precedence as the response: updated_at is always the row clock, a
+    // user field named published_at wins over the row's.
+    const f = name === 'updated_at' ? null : fields.find((x) => x.name === name);
+    if (f && !NOT_FILTERABLE.has(f.type)) {
+      order = `json_extract(published_data, ?) COLLATE NOCASE ${dir}, id`;
+      orderArgs.push(jsonPath(name));
+    } else if (!f && (name === 'updated_at' || name === 'published_at')) {
+      order = `${name} ${dir}, id`;
+    } else {
+      throw new QueryError(`Cannot sort by "${name}".`);
+    }
+  }
+  return { where, args, order, orderArgs };
+}
+
+// "author,tags" -> the relation fields to expand.
+export function includeFields(fields, include) {
+  return [...new Set(String(include).split(',').map((s) => s.trim()).filter(Boolean))].map((name) => {
+    const f = fields.find((x) => x.name === name && x.type === 'relation' && x.collection);
+    if (!f) throw new QueryError(`Cannot include "${name}": not a relation field.`);
+    return f;
+  });
+}
+
+// Replaces related slugs with the published entry, one level deep and one query
+// per field. A target that is missing or not live stays a plain slug.
+export function expandRelations(db, items, relFields) {
+  for (const f of relFields) {
+    const slugs = new Set<string>();
+    for (const it of items) for (const s of [it[f.name]].flat()) if (typeof s === 'string' && s) slugs.add(s);
+    const target = slugs.size ? db.prepare('SELECT id FROM collections WHERE slug = ?').get(f.collection) : null;
+    if (!target) continue;
+    const bySlug = new Map(
+      db
+        .prepare("SELECT slug, published_data, published_at, updated_at FROM entries WHERE collection_id = ? AND status = 'published' AND published_at <= datetime('now') AND slug IN (SELECT value FROM json_each(?))")
+        .all(target.id, JSON.stringify([...slugs]))
+        .map((r) => [r.slug, publicItem(r)]),
+    );
+    const swap = (s) => bySlug.get(s) ?? s;
+    for (const it of items) if (it[f.name]) it[f.name] = Array.isArray(it[f.name]) ? it[f.name].map(swap) : swap(it[f.name]);
+  }
+  return items;
+}
+
+function publishedWhere(collectionId, updatedSince, query: any = null) {
   const where = ["collection_id = ? AND status = 'published' AND published_at <= datetime('now')"];
   const args: any[] = [collectionId];
   // published_at counts too: an entry that went live after the cursor was
   // taken (scheduled) has an old updated_at and would otherwise be skipped.
   if (updatedSince) { const c = sqlUtc(updatedSince); where.push('(updated_at > ? OR published_at > ?)'); args.push(c, c); }
+  if (query) { where.push(...query.where); args.push(...query.args); }
   return { where, args };
+}
+
+// One row as the API shows it. published_at here is the entries table's
+// publish-lifecycle clock, kept only as a fallback: a user-defined field of the
+// same name (as ttb's articles schema has) is real entry data and must win, not
+// be shadowed. updated_at is the opposite case: it is the cursor updated_since
+// filters on, so the row's write clock always wins over a same-named data field
+// (otherwise incremental pulls see stale values).
+function publicItem(r) {
+  const item = { published_at: isoUtc(r.published_at), ...JSON.parse(r.published_data), updated_at: isoUtc(r.updated_at) };
+  if (!item.slug) item.slug = r.slug; // pre-fix snapshots missing the native slug
+  return item;
 }
 
 // Live published rows matching the same filter as listPublished, so a sync
 // client can tell a complete paged read from a short one.
-export function countPublished(db, collectionId, updatedSince = '') {
-  const { where, args } = publishedWhere(collectionId, updatedSince);
+export function countPublished(db, collectionId, updatedSince = '', query: any = null) {
+  const { where, args } = publishedWhere(collectionId, updatedSince, query);
   return db.prepare(`SELECT COUNT(*) AS n FROM entries WHERE ${where.join(' AND ')}`).get(...args).n;
 }
 
-export function listPublished(db, collectionId, { limit = 50, offset = 0, updatedSince = '' }: any = {}) {
-  const { where, args } = publishedWhere(collectionId, updatedSince);
+// query: the result of listQuery, or null for the default order.
+export function listPublished(db, collectionId, { limit = 50, offset = 0, updatedSince = '', query = null }: any = {}) {
+  const { where, args } = publishedWhere(collectionId, updatedSince, query);
   return db
     .prepare(
       `SELECT slug, published_data, published_at, updated_at FROM entries
        WHERE ${where.join(' AND ')}
-       ORDER BY published_at DESC, id LIMIT ? OFFSET ?`,
+       ORDER BY ${query?.order ?? 'published_at DESC, id'} LIMIT ? OFFSET ?`,
     )
-    .all(...args, clampLimit(limit), Math.max(0, Math.floor(Number(offset) || 0)))
-    // published_at here is the entries table's publish-lifecycle clock, kept
-    // only as a fallback: a user-defined field of the same name (as ttb's
-    // articles schema has) is real entry data and must win, not be shadowed.
-    // updated_at is the opposite case: it is the cursor updated_since
-    // filters on, so the row's write clock always wins over a same-named
-    // data field (otherwise incremental pulls see stale values).
-    .map((r) => {
-      const item = { published_at: isoUtc(r.published_at), ...JSON.parse(r.published_data), updated_at: isoUtc(r.updated_at) };
-      if (!item.slug) item.slug = r.slug; // pre-fix snapshots missing the native slug
-      return item;
-    });
+    .all(...args, ...(query?.orderArgs ?? []), clampLimit(limit), Math.max(0, Math.floor(Number(offset) || 0)))
+    .map(publicItem);
 }
 
 // Entries published with a future date. Folded into the API ETag so a cached
@@ -971,7 +1062,5 @@ export function getPublished(db, collectionId, slug) {
     .prepare("SELECT slug, published_data, published_at, updated_at FROM entries WHERE collection_id = ? AND slug = ? AND status = 'published' AND published_at <= datetime('now')")
     .get(collectionId, slug);
   if (!row) return null;
-  const item = { published_at: isoUtc(row.published_at), ...JSON.parse(row.published_data), updated_at: isoUtc(row.updated_at) };
-  if (!item.slug) item.slug = row.slug;
-  return item;
+  return publicItem(row);
 }

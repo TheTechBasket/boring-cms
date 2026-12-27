@@ -244,7 +244,7 @@ async function main() {
   const t0 = Date.now();
 
   // Bootstrap (untimed): setup admin, project, rate limit, keys, seed media ref.
-  expectStatus(await form('POST', '/setup', { email: 'bench@example.com', password: 'bench-password-1234', password_confirm: 'bench-password-1234' }), 302);
+  expectStatus(await form('POST', '/setup', { email: 'bench@example.com', password: 'bench-password-1234', password_confirm: 'bench-password-1234', setup_token: process.env.BENCH_SETUP_TOKEN || '' }), 302);
   expectStatus(await form('POST', '/admin/projects', { name: 'Bench', slug: project }), 302);
   // Raise the per-key rate limit far above anything the bench produces; the
   // default 60 req/min would turn the whole run into a 429 measurement.
@@ -403,6 +403,19 @@ async function main() {
   const verTag = (await api(`/api/v1/${project}/_version`)).headers.get('etag');
   await phase('read_version_304', N(300), async () => {
     expectStatus(await api(`/api/v1/${project}/_version`, { headers: { 'If-None-Match': verTag } }), 304, 200);
+  });
+
+  // v0.27.0: filter, sort and relation expansion. The offset varies so each
+  // call misses the response cache and pays for the json_extract scan.
+  await phase('read_filter_sort_uncached', N(100), async (i) => {
+    expectStatus(await api(`/api/v1/${project}/long-articles?filter[author]=nobody&sort=-views&offset=${i}`), 200);
+  });
+  await mcp('apply_schema', { schema: { collections: [{ slug: 'bench-linked', name: 'Bench Linked', fields: [{ name: 'post', label: 'Post', type: 'relation', collection: 'short-posts' }] }] } });
+  await mcp('batch_create_entries', { collection: 'bench-linked', entries: shortSlugs.slice(0, 50).map((s) => ({ data: { post: s } })), publish: true });
+  await phase('read_include_uncached', N(100), async (i) => {
+    const r = await api(`/api/v1/${project}/bench-linked?include=post&limit=50&v=${i}`);
+    expectStatus(r, 200);
+    if (typeof (await r.json()).items[0].post !== 'object') throw new Error('include did not expand');
   });
 
   // Update then immediately read back through the public API; asserts the

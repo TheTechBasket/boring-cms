@@ -82,7 +82,15 @@ curl -H "Authorization: Bearer yn_..." \
 # Single entry by slug
 curl -H "Authorization: Bearer yn_..." \
   http://localhost:3000/api/v1/<project>/<collection>/<slug>
+
+# Filter, sort, and expand a relation field into the related entry
+curl -g -H "Authorization: Bearer yn_..." \
+  "http://localhost:3000/api/v1/<project>/<collection>?filter[category]=news&sort=-date&include=author"
 ```
+
+Several filters must all match. An unknown field in `filter`, `sort` or
+`include` returns `400`. `include` also works on a single entry; a related
+entry that is not live stays a slug.
 
 Responses carry an `ETag` per collection. Send `If-None-Match` for cheap
 `304` responses until the next change in that collection. `/_version`
@@ -107,7 +115,27 @@ curl -H "Authorization: Bearer yn_..." \
 Optional resized variants (320px, 1024px) when `sharp` is installed.
 50 MB limit per file.
 
-### Backup and restore
+### Back up the whole instance
+
+```bash
+npx boring-cms backup                      # to data/backups/<time>, or pass a folder
+npx boring-cms restore <folder>            # shows what would change
+npx boring-cms restore <folder> --yes      # stop the server first
+npx boring-cms restore <folder> --project blog --yes
+```
+
+In a git checkout, use `node lib/backup.ts` in place of `npx boring-cms`.
+
+- Backup works while the server runs. It holds every database and the local media.
+- `SECRET_KEY` is not in the backup. Keep a copy of `.env` somewhere else.
+- Restore brings back entries and their schema together, so later schema
+  changes are undone too. The data from before goes to `data/backups/`.
+- A backup from an older version is upgraded on start. One from a newer
+  version is refused.
+- On a server with another `SECRET_KEY`, set `BACKUP_SECRET_KEY` to the old one.
+- API keys revoked after the backup work again. Sync clients need one full sync.
+
+### Export and import one project
 
 ```bash
 # Export (read-scope key)

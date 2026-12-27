@@ -42,12 +42,15 @@ export function buildOpenApi({ origin, project, rateLimit = 0, counterLimit = 0 
           { name: 'limit', in: 'query', schema: { type: 'integer', default: 50 } },
           { name: 'offset', in: 'query', schema: { type: 'integer', default: 0 } },
           { name: 'updated_since', in: 'query', schema: { type: 'string' }, description: 'ISO 8601 UTC. Entries changed after this time, including scheduled entries whose go-live passed it.' },
+          { name: 'filter', in: 'query', style: 'deepObject', explode: true, schema: { type: 'object', additionalProperties: { type: 'string' } }, description: 'Exact match by field: filter[category]=news. Several filters must all match. A relation field matches by entry slug. Markdown, JSON, image and counter fields cannot be filtered.' },
+          { name: 'sort', in: 'query', schema: { type: 'string' }, description: 'Field name, or -field for descending. Also updated_at and published_at. Default: newest published first.' },
+          { name: 'include', in: 'query', schema: { type: 'string' }, description: 'Comma-separated relation fields to expand into the related entry, one level deep. A related entry that is not live stays a slug.' },
           { name: 'If-None-Match', in: 'header', schema: { type: 'string' }, description: 'ETag from a previous response; a match returns an empty 304.' },
         ],
         responses: {
-          200: jsonResponse('Entry list. total counts every live published entry matching updated_since, independent of limit/offset.', { type: 'object', properties: { items: { type: 'array', items: { $ref: '#/components/schemas/Entry' } }, total: { type: 'integer' } } }, ETAG_HEADER),
+          200: jsonResponse('Entry list. total counts every live published entry matching updated_since and filter, independent of limit/offset.', { type: 'object', properties: { items: { type: 'array', items: { $ref: '#/components/schemas/Entry' } }, total: { type: 'integer' } } }, ETAG_HEADER),
           304: { description: 'Not modified (If-None-Match matched).', headers: ETAG_HEADER },
-          401: ERR('Missing or invalid API key.'), 404: ERR('Unknown project or collection.'),
+          400: ERR('Unknown field in filter, sort or include, or a bad updated_since.'), 401: ERR('Missing or invalid API key.'), 404: ERR('Unknown project or collection.'),
         },
       },
     },
@@ -58,6 +61,7 @@ export function buildOpenApi({ origin, project, rateLimit = 0, counterLimit = 0 
         parameters: [
           { name: 'collection', in: 'path', required: true, schema: { type: 'string' } },
           { name: 'entry', in: 'path', required: true, schema: { type: 'string' }, description: 'Entry slug.' },
+          { name: 'include', in: 'query', schema: { type: 'string' }, description: 'Comma-separated relation fields to expand, as on the list.' },
           { name: 'If-None-Match', in: 'header', schema: { type: 'string' } },
         ],
         responses: {

@@ -1,6 +1,6 @@
 {
   "name": "boring-cms",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "description": "Open-source headless CMS. One deploy, many projects.",
   "license": "MIT",
   "repository": {
@@ -35,7 +35,7 @@
     "prepack": "tsc -p tsconfig.build.json",
     "postpack": "rm -f server.js lib/*.js",
     "start": "MALLOC_MMAP_THRESHOLD_=1048576 node server.ts",
-    "smoke": "node scripts/smoke.ts",
+    "smoke": "node scripts/smoke.ts && node scripts/smoke-content.ts",
     "verify:pack": "node scripts/verify-pack.ts",
     "css": "tailwindcss -i styles/admin.src.css -o public/admin.css --minify",
     "css:watch": "tailwindcss -i styles/admin.src.css -o public/admin.css --watch"

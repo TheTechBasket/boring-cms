@@ -96,6 +96,9 @@ for rt in "${RT[@]}"; do
       echo "{\"label\":\"$LABEL\",\"failed\":\"server did not start\"}" > "$OUT"
       echo "FAILED to start; log tail:"; tail -5 "$OUT.server.log"
     else
+      # TRUST_PROXY=1 makes first-run setup ask for the token from the log.
+      export BENCH_SETUP_TOKEN=$(sed -n 's/^Setup token.*: //p' "$OUT.server.log")
+      sed -i '/^Setup token/d' "$OUT.server.log"
       "$NODE_BIN" bench/bench2.mjs --base "http://127.0.0.1:$PORT" --out "$OUT" --label "$LABEL" \
         || { echo "driver failed for $LABEL"; FAILED=1; }
       PEAK_KB=$(grep VmHWM "/proc/$SERVER_PID/status" 2>/dev/null | awk '{print $2}')

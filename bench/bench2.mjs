@@ -188,7 +188,7 @@ async function main() {
   const t0 = Date.now();
 
   // Bootstrap (untimed): setup, project, rate limit, keys.
-  expectStatus(await form('POST', '/setup', { email: 'bench@example.com', password: 'bench-password-1234', password_confirm: 'bench-password-1234' }), 302);
+  expectStatus(await form('POST', '/setup', { email: 'bench@example.com', password: 'bench-password-1234', password_confirm: 'bench-password-1234', setup_token: process.env.BENCH_SETUP_TOKEN || '' }), 302);
   expectStatus(await form('POST', '/admin/projects', { name: 'Bench2', slug: project }), 302);
   expectStatus(await form('POST', `/admin/projects/${project}/rate-limit`, { rate_limit_per_min: '100000000' }), 302);
   readKey = ((await (await form('POST', `/admin/projects/${project}/api-keys`, { name: 'b2-read' })).text()).match(/yn_[A-Za-z0-9_-]+/) || [])[0];

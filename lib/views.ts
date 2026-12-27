@@ -730,7 +730,7 @@ export function projectDetailPage({ user, projects, project, settingKeys, global
   });
 }
 
-export function globalSettingsPage({ user, projects, settingKeys, editKey = '', storages = [], storageEdit = null, notice: pageNotice }: any): string {
+export function globalSettingsPage({ user, projects, settingKeys, editKey = '', storages = [], storageEdit = null, slowQueries = [], notice: pageNotice }: any): string {
   const editing = editKey && settingKeys.some((s: any) => s.key === editKey);
   // storages: [{name, endpoint, bucket, key, region, public_url}] with the
   // secret never included. storageEdit pre-fills the form for one of them.
@@ -801,6 +801,20 @@ export function globalSettingsPage({ user, projects, settingKeys, editKey = '', 
         ${editingStorage ? `<a href="/admin/settings" class="text-sm text-muted-foreground no-underline hover:underline">Cancel edit</a>` : ''}
       `,
       })}
+
+      ${slowQueries.length ? `${sectionHeading('Slow queries')}
+      <p class="text-sm text-muted-foreground">Over 10 ms, last 30 days.</p>
+      ${tableCard(`<table class="w-full border-collapse">
+        ${tableHead([{ label: 'Database' }, { label: 'Query' }, { label: 'Count' }, { label: 'Average' }, { label: 'Slowest' }, { label: 'Last' }])}
+        <tbody>${slowQueries.map((q: any) => `<tr class="border-b border-border">
+          <td class="p-3 text-sm whitespace-nowrap">${escapeHtml(q.db.replace(/^project:/, ''))}</td>
+          <td class="p-3 text-sm text-muted-foreground min-w-80"><code class="break-words">${escapeHtml(q.sql.replace(/\s+/g, ' ').slice(0, 200))}</code></td>
+          <td class="p-3 text-sm">${q.n}</td>
+          <td class="p-3 text-sm whitespace-nowrap">${Math.round(q.avg_ms)} ms</td>
+          <td class="p-3 text-sm whitespace-nowrap">${Math.round(q.max_ms)} ms</td>
+          <td class="p-3 text-sm text-muted-foreground whitespace-nowrap">${escapeHtml(q.last_at.slice(0, 10))}</td>
+        </tr>`).join('')}</tbody>
+      </table>`)}` : ''}
     `,
   });
 }

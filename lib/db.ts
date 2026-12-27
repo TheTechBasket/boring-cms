@@ -69,15 +69,38 @@ export function openCoreDb(dataDir, migrationsDir) {
   applyPragmas(db);
   runMigrations(db, migrationsDir);
 
-  const logSlowQuery = (dbName, sql, ms) => {
-    try {
-      db.prepare('INSERT INTO slow_queries (db, sql, duration_ms) VALUES (?, ?, ?)').run(dbName, sql, ms);
-    } catch {
-      // never let slow-query logging break the request path
-    }
-  };
+  return instrument(db, 'core', (dbName, sql, ms) => recordSlowQuery(db, dbName, sql, ms));
+}
 
-  return instrument(db, 'core', logSlowQuery);
+// Best effort: never lets slow-query logging break the request path. Every
+// 100th row also drops rows older than 30 days, so the log cannot grow forever.
+export function recordSlowQuery(coreDb, dbName, sql, ms) {
+  try {
+    const { lastInsertRowid } = coreDb.prepare('INSERT INTO slow_queries (db, sql, duration_ms) VALUES (?, ?, ?)').run(dbName, sql, ms);
+    if (Number(lastInsertRowid) % 100 === 0) coreDb.prepare("DELETE FROM slow_queries WHERE created_at < datetime('now', '-30 days')").run();
+  } catch {}
+}
+
+// Grouped for the settings page, most total time first.
+export function listSlowQueries(coreDb, limit = 20) {
+  return coreDb
+    .prepare(
+      `SELECT db, sql, COUNT(*) AS n, avg(duration_ms) AS avg_ms, max(duration_ms) AS max_ms, max(created_at) AS last_at
+       FROM slow_queries WHERE created_at >= datetime('now', '-30 days')
+       GROUP BY db, sql ORDER BY sum(duration_ms) DESC LIMIT ?`,
+    )
+    .all(limit);
+}
+
+// Deletes and revision pruning leave free pages that SQLite never gives back.
+// Rewrites the file once a quarter of it (and at least 8 MB) is empty.
+// Blocking, so only called when a project has been idle.
+export function compactIfBloated(db, minFreePages = 2048) {
+  const free = db.prepare('PRAGMA freelist_count').get().freelist_count;
+  const pages = db.prepare('PRAGMA page_count').get().page_count;
+  if (free < minFreePages || free < pages / 4) return false;
+  db.exec('VACUUM');
+  return true;
 }
 
 function runMigrations(db, migrationsDir) {
@@ -160,6 +183,11 @@ export class ProjectDbManager {
     for (const [slug, entry] of this.handles) {
       if (now - entry.lastUsed > IDLE_MS) {
         this.beforeClose?.(slug);
+        try {
+          compactIfBloated(entry.db);
+        } catch (err: any) {
+          console.error(`compact ${slug} skipped: ${err.message}`); // disk full or a backup is reading
+        }
         entry.db.close();
         this.handles.delete(slug);
       }

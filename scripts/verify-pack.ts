@@ -55,7 +55,7 @@ try {
 
   if (!failed) {
     console.log('verify-pack: packaged server up, running smoke suite');
-    execSync('node scripts/smoke.ts', { cwd: repo, stdio: 'inherit' });
+    execSync('pnpm smoke', { cwd: repo, stdio: 'inherit' });
 
     console.log('verify-pack: running benchmark against the packaged server');
     const benchOut = path.join(work, 'bench.json');

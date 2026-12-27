@@ -268,6 +268,7 @@ Every project has its own base URL, `https://<host>/api/v1/<project>`, its own S
 | MCP (JSON-RPC 2.0) | `POST /mcp/<project>` | key with MCP access on; write tools also need write scope |
 | Create, edit, publish, schedule, delete entries | tools `create_entry`, `update_entry`, `publish_entry` (with `at` to schedule), `unpublish_entry`, `delete_entry`, `batch_create_entries` | write |
 | Change the schema | tools `create_collection`, `add_field`, `update_field`, `remove_field`, `apply_schema`, or `POST /schema` | write |
+| Filter, sort, expand | `GET /<collection>?filter[<field>]=x&sort=-<field>&include=<relation>` | read |
 | Files | `POST /media` (multipart) or `upload_media` | write |
 | Backup and restore | `GET /export`, `POST /import` | read to export, write to import |
 | Counter votes and totals | see The counter field | none for public fields |

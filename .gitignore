@@ -12,8 +12,7 @@ data/
 # marketing: full demos copy stays local
 /marketing/demos-full/
 
-# promotion plan stays local
+# promotion plan and hosted-instance ops notes stay local
+/docs/private/
 /plans/promotion.md
-
-# ops plans hold hosted-instance infra details, stay local
 /plans/ops-*.md

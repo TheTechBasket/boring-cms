@@ -25,6 +25,11 @@ const path = (await import('node:path')).default;
 const baseDir = process.env.BORING_CMS_HOME || path.join(homedir(), '.boring-cms');
 mkdirSync(baseDir, { recursive: true });
 
+if (['backup', 'restore'].includes(process.argv[2])) {
+  const { runBackupCli } = await import('../lib/backup.js').catch(() => import('../lib/backup.ts'));
+  process.exit(await runBackupCli(process.argv.slice(2), baseDir));
+}
+
 const { createApp } = await import('../server.js').catch(() => import('../server.ts'));
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const app = createApp({ baseDir });

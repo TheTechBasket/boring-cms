@@ -15,6 +15,10 @@ import {
   hasUnpublishedChanges,
   validateEntryData,
   listPublished,
+  listQuery,
+  includeFields,
+  expandRelations,
+  QueryError,
   listScheduled,
   entryState,
   getPublished,
@@ -145,10 +149,22 @@ const TOOLS = [
         limit: { type: 'number', description: 'Max entries (default 50, cap 100)' },
         offset: { type: 'number', description: 'Pagination offset' },
         updated_since: str('Only entries updated after this UTC timestamp (ISO 8601 or "YYYY-MM-DD HH:MM:SS")'),
+        filter: { type: 'object', description: 'Exact match by field, e.g. {"category": "news"}. Several fields must all match. A relation field matches by entry slug.' },
+        sort: str('Field name, or -field for descending, e.g. "-updated_at"'),
+        include: str('Comma-separated relation fields to expand into the full entry'),
       },
       required: ['collection'],
     },
-    handler: (db, args, collection) => listPublished(db, collection.id, { limit: args.limit ?? 50, offset: args.offset ?? 0, updatedSince: args.updated_since ?? '' }),
+    handler: (db, args, collection) => {
+      try {
+        const query = listQuery(collection.fields, { filters: Object.entries(args.filter ?? {}), sort: args.sort ?? '' });
+        const items = listPublished(db, collection.id, { limit: args.limit ?? 50, offset: args.offset ?? 0, updatedSince: args.updated_since ?? '', query });
+        return expandRelations(db, items, includeFields(collection.fields, args.include ?? ''));
+      } catch (err) {
+        if (err instanceof QueryError) throw new ToolError(err.message);
+        throw err;
+      }
+    },
   },
   {
     name: 'list_scheduled',
