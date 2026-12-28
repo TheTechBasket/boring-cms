@@ -83,9 +83,9 @@ export async function readFormBody(req) {
   return out;
 }
 
-export function parseCookies(req) {
+export function parseCookies(req): Record<string, string> {
   const header = req.headers.cookie;
-  const out = {};
+  const out: Record<string, string> = {};
   if (!header) return out;
   for (const part of header.split(';')) {
     const eq = part.indexOf('=');

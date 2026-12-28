@@ -531,6 +531,29 @@ async function main() {
     const rows = await mcp('list_scheduled', { collection: 'short-posts' });
     if (!rows.length || !rows.every((r) => r.publish_at)) throw new Error('list_scheduled returned no scheduled rows');
   });
+  // Admin pages an editor opens all day. They run on the same thread as the
+  // public API, so a slow one stalls reads for everybody.
+  const adminPage = async (suffix, marker) => {
+    const res = await fetch(`${base}/admin/projects/${project}/collections${suffix}`, { headers: { Cookie: cookie } });
+    const body = await res.text();
+    if (res.status !== 200 || !body.includes(marker)) throw new Error(`admin page ${suffix || '/'} -> ${res.status}`);
+  };
+  await phase('admin_dashboard', N(50), () => adminPage('', 'Next to go live'));
+  await phase('admin_entry_list', N(50), () => adminPage('/short-posts', 'Latest edits'));
+  await phase('admin_entry_list_scheduled', N(50), () => adminPage('/short-posts?status=scheduled', 'move-form'));
+  await phase('admin_calendar', N(50), () => adminPage('/short-posts?view=calendar', 'aria-label="Calendar"'));
+  await phase('admin_patterns', N(50), () => adminPage('/short-posts?view=patterns', 'By month'));
+  await phase('admin_home', N(50), async () => {
+    const res = await fetch(`${base}/admin/projects`, { headers: { Cookie: cookie } });
+    if (res.status !== 200 || !(await res.text()).includes('New project')) throw new Error(`home -> ${res.status}`);
+  });
+  await phase('admin_schedule_move', N(20), async (i) => {
+    const form = new URLSearchParams([['days', '1'], ['direction', i % 2 ? 'earlier' : 'later'], ...schedSlugs.slice(0, 50).map((s) => ['entry', s])]);
+    const res = await fetch(`${base}/admin/projects/${project}/collections/short-posts/schedule/move`, { method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' }, body: form });
+    if (res.status !== 200 || !(await res.text()).includes('Moved ')) throw new Error(`schedule move -> ${res.status}`);
+  });
+  await phase('admin_editor', N(50), (i) => adminPage(`/short-posts/${schedSlugs[i % schedSlugs.length]}`, 'data-entry-save'));
+  await phase('admin_fields', N(20), () => adminPage('/short-posts?view=fields', 'data-field-list'));
   await phase('get_entry_draft_scheduled', N(100), async (i) => {
     const e = await mcp('get_entry', { collection: 'short-posts', slug: schedSlugs[i % schedSlugs.length], draft: true });
     if (e.status !== 'scheduled') throw new Error(`expected scheduled, got ${e.status}`);
@@ -752,6 +775,12 @@ async function main() {
   await phase('delete_entries', N(200), async (i) => {
     await mcp('delete_entry', { collection: 'short-posts', slug: shortSlugs[i] });
   });
+
+  await phase('trash_list', N(50), () => mcp('list_trash', { collection: 'short-posts', limit: 100 }));
+  await phase('admin_trash', N(50), () => adminPage('/short-posts?view=trash', 'Restore'));
+  const trashed = await mcp('list_trash', { collection: 'short-posts', limit: 100 });
+  await phase('restore_entries', Math.min(trashed.length, N(100)), (i) => mcp('restore_entry', { collection: 'short-posts', id: trashed[i].id }));
+  await phase('list_drafts_search', N(50), () => mcp('list_entries', { collection: 'short-posts', status: 'all', q: 'nothing has this text' }));
 
   // v0.23.0: admin login rate limit (per-IP, checked before password hash).
   cookie = null;

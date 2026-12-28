@@ -548,24 +548,90 @@ function parseEntry(row) {
 }
 
 // q: matched against the entry's raw JSON data and slug (substring, case-insensitive).
-// status: 'draft' | 'published' exact match.
-export function listEntries(db, collectionId, { limit = 50, offset = 0, q = '', status = '' }: any = {}) {
+// status: display state, same split as entryState(). 'published' is live now,
+// 'scheduled' is published with a future date (listed soonest first).
+const STATE_SQL: Record<string, string> = {
+  draft: "status = 'draft'",
+  published: "status = 'published' AND published_at <= datetime('now')",
+  scheduled: "status = 'published' AND published_at > datetime('now')",
+};
+
+// The date an entry shows readers: its own date field when it has one, else
+// when it went live here. Keep in step with migrations/project/009.
+const POST_DATE_SQL = "COALESCE(NULLIF(json_extract(data, '$.published_at'), ''), NULLIF(json_extract(data, '$.published'), ''), NULLIF(json_extract(data, '$.date'), ''), published_at)";
+
+export function postDate(e): string {
+  return String(e.data?.published_at || e.data?.published || e.data?.date || e.published_at || '');
+}
+
+// Entries for the calendar, without reading bodies into JS. Published ones sit
+// on their post date, scheduled ones on their go-live time.
+export function datedEntries(db, collection, from: string, to: string) {
+  const label = collection.fields.find((f) => f.type === 'text')?.name ?? '';
+  const pick = (when: string, state: string) => db
+    .prepare(`SELECT slug, status, published_at, ${when} AS day, json_extract(data, '$."' || ? || '"') AS label FROM entries WHERE collection_id = ? AND ${STATE_SQL[state]} AND ${when} >= ? AND ${when} < ? ORDER BY ${when} LIMIT 1000`)
+    .all(label.replaceAll('"', ''), collection.id, from, to);
+  return [...pick(POST_DATE_SQL, 'published'), ...pick('published_at', 'scheduled')];
+}
+
+// Post dates of the live entries plus the values they can be filtered by.
+// Reads every entry once, then answers from memory until content changes.
+let patternCache: any = null;
+export function patternRows(db, collection) {
+  if (patternCache?.db !== db || patternCache.gen !== db.gen || patternCache.id !== collection.id) {
+    const fields = collection.fields.filter((f) => ['text', 'relation', 'boolean', 'number'].includes(f.type) && !f.multiple).slice(0, 12);
+    const columns = fields.map((f, i) => `, json_extract(data, '$."${f.name.replace(/["'\\]/g, '')}"') AS v${i}`).join('');
+    const rows = db.prepare(`SELECT ${POST_DATE_SQL} AS day${columns} FROM entries WHERE collection_id = ? AND ${STATE_SQL.published}`).all(collection.id);
+    // Worth filtering by: a few values that repeat, not titles or ids.
+    const filters = fields.map((f, i) => {
+      const n = new Map<string, number>();
+      for (const r of rows) if (r[`v${i}`] !== null && r[`v${i}`] !== '') n.set(String(r[`v${i}`]), (n.get(String(r[`v${i}`])) || 0) + 1);
+      return { name: f.name, label: f.label || f.name, column: `v${i}`, values: [...n].sort((a, b) => b[1] - a[1]) };
+    }).filter((f) => f.values.length > 1 && f.values.length <= 200 && f.values.length < rows.length / 2);
+    patternCache = { db, gen: db.gen, id: collection.id, rows, filters };
+  }
+  return patternCache;
+}
+
+// edited: also report whether a published entry has saved changes not live yet.
+// between: [from, to] UTC go-live range, inclusive (one day of the calendar).
+export function listEntries(db, collectionId, { limit = 50, offset = 0, q = '', status = '', between = null, edited = false }: any = {}) {
   const where = ['collection_id = ?'];
   const args: any[] = [collectionId];
   if (q) { where.push('(data LIKE ? ESCAPE \'\\\' OR slug LIKE ? ESCAPE \'\\\')'); const like = `%${likeEscape(q)}%`; args.push(like, like); }
-  if (status) { where.push('status = ?'); args.push(status); }
+  if (Object.hasOwn(STATE_SQL, status)) where.push(STATE_SQL[status]);
+  if (between) { where.push('published_at BETWEEN ? AND ?'); args.push(...between); }
+  const order = status === 'scheduled' ? 'published_at, id' : 'updated_at DESC, id';
   return db
-    .prepare(`SELECT id, slug, status, data, updated_at, published_at FROM entries WHERE ${where.join(' AND ')} ORDER BY updated_at DESC, id LIMIT ? OFFSET ?`)
+    .prepare(`SELECT id, slug, status, data, updated_at, published_at${edited ? ', published_data' : ''} FROM entries WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ? OFFSET ?`)
     .all(...args, limit, offset)
-    .map((r) => ({ ...r, data: JSON.parse(r.data) }));
+    .map((r) => {
+      if (!edited) return { ...r, data: JSON.parse(r.data) };
+      const { published_data, ...e } = parseEntry(r);
+      return { ...e, edited: hasUnpublishedChanges({ ...e, published_data }) };
+    });
 }
 
 export function countEntries(db, collectionId, { q = '', status = '' }: any = {}) {
   const where = ['collection_id = ?'];
   const args: any[] = [collectionId];
   if (q) { where.push('(data LIKE ? ESCAPE \'\\\' OR slug LIKE ? ESCAPE \'\\\')'); const like = `%${likeEscape(q)}%`; args.push(like, like); }
-  if (status) { where.push('status = ?'); args.push(status); }
+  if (Object.hasOwn(STATE_SQL, status)) where.push(STATE_SQL[status]);
   return db.prepare(`SELECT COUNT(*) AS n FROM entries WHERE ${where.join(' AND ')}`).get(...args).n;
+}
+
+// Entries per display state and collection, answered from the covering index
+// (no entry body is read). Map: collection id -> counts plus next go-live.
+export function entryCounts(db): Map<number, { draft: number; published: number; scheduled: number; total: number }> {
+  const rows = db.prepare(`SELECT collection_id AS id, COUNT(*) AS total, SUM(status = 'draft') AS draft,
+      SUM(status = 'published' AND published_at > datetime('now')) AS scheduled
+    FROM entries GROUP BY collection_id`).all();
+  return new Map(rows.map((r) => [r.id, { draft: r.draft, scheduled: r.scheduled ?? 0, published: r.total - r.draft - (r.scheduled ?? 0), total: r.total }]));
+}
+
+// Go-live times still ahead, soonest first, for the publishing calendar.
+export function scheduledTimes(db, collectionId): string[] {
+  return db.prepare(`SELECT published_at FROM entries WHERE collection_id = ? AND ${STATE_SQL.scheduled} ORDER BY published_at`).all(collectionId).map((r) => r.published_at);
 }
 
 function likeEscape(s: string): string {
@@ -675,12 +741,12 @@ export function publishEntry(db, entryId, { preserveTimestamps = false, at = '' 
   // A republish must not pull a still-scheduled entry live early.
   const keepTimestamp = !at && entry.published_at && (preserveTimestamps || entryState('published', entry.published_at) === 'scheduled');
   if (at) {
-    db.prepare("UPDATE entries SET status = 'published', published_data = ?, published_at = ? WHERE id = ?").run(JSON.stringify(snapshot), sqlUtc(at), entryId);
+    db.prepare("UPDATE entries SET status = 'published', published_data = ?, published_at = ?, go_live = ? > datetime('now') WHERE id = ?").run(JSON.stringify(snapshot), sqlUtc(at), sqlUtc(at), entryId);
   } else {
     db.prepare(
       keepTimestamp
         ? "UPDATE entries SET status = 'published', published_data = ? WHERE id = ?"
-        : "UPDATE entries SET status = 'published', published_data = ?, published_at = datetime('now') WHERE id = ?",
+        : "UPDATE entries SET status = 'published', published_data = ?, published_at = datetime('now'), go_live = 0 WHERE id = ?",
     ).run(JSON.stringify(snapshot), entryId);
   }
   bumpContentVersion(db, entry.collection_id);
@@ -697,14 +763,130 @@ export function hasUnpublishedChanges(entry) {
   return JSON.stringify(snapshot) !== JSON.stringify(entry.published_data);
 }
 
+// Moves scheduled entries by whole days. Only the go-live time changes, so
+// saved edits that are not live stay unpublished. All or nothing: an entry that
+// would land in the past fails the move. Returns the number moved.
+// ponytail: a day is 24 hours, so a move across a clock change shifts the local
+// time by an hour in zones that have one.
+export function shiftScheduled(db, collectionId, slugs: string[], days: number): number {
+  const find = db.prepare(`SELECT id, slug, published_at FROM entries WHERE collection_id = ? AND slug = ? AND ${STATE_SQL.scheduled}`);
+  const rows = slugs.map((s) => find.get(collectionId, s)).filter(Boolean)
+    .map((r) => ({ ...r, at: new Date(new Date(isoUtc(r.published_at)).getTime() + days * 864e5) }));
+  const past = rows.filter((r) => r.at.getTime() <= Date.now());
+  if (past.length) throw new Error(`${past.length} of ${rows.length} entries would move into the past. Nothing was moved.`);
+  if (!rows.length) return 0;
+  const set = db.prepare('UPDATE entries SET published_at = ? WHERE id = ?');
+  db.exec('BEGIN');
+  try {
+    for (const r of rows) set.run(sqlUtc(r.at.toISOString()), r.id);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  bumpContentVersion(db, collectionId);
+  return rows.length;
+}
+
 export function unpublishEntry(db, entryId) {
-  const r = db.prepare("UPDATE entries SET status = 'draft', published_data = NULL, published_at = NULL WHERE id = ? RETURNING collection_id").get(entryId);
+  const r = db.prepare("UPDATE entries SET status = 'draft', published_data = NULL, published_at = NULL, go_live = 0 WHERE id = ? RETURNING collection_id").get(entryId);
   if (r) bumpContentVersion(db, r.collection_id);
 }
 
+// Webhook event for a publish, or null when nothing changed for readers yet:
+// a scheduled entry announces itself when it goes live (takeLive).
+export function publishEvent(before, after): 'entry.publish' | 'entry.unpublish' | null {
+  if (entryState(after.status, after.published_at) !== 'scheduled') return 'entry.publish';
+  return before && entryState(before.status, before.published_at) === 'published' ? 'entry.unpublish' : null;
+}
+
+// Scheduled entries that went live since the last call. Each comes back once,
+// also after a restart.
+export function takeLive(db): { slug: string; collection: string; published_at: string }[] {
+  return db.prepare(`UPDATE entries SET go_live = 0 WHERE go_live = 1 AND published_at <= datetime('now')
+    RETURNING slug, published_at, (SELECT slug FROM collections WHERE id = collection_id) AS collection`).all();
+}
+
+export function nextGoLive(db): number {
+  const at = db.prepare('SELECT min(published_at) AS at FROM entries WHERE go_live = 1').get().at;
+  return at ? Date.parse(isoUtc(at)) : Infinity;
+}
+
+// Changes whenever the saved content does. Lets a writer say which text it read.
+export function entryVersion(entry): string {
+  return createHash('sha256').update(JSON.stringify(entry.data)).digest('hex').slice(0, 16);
+}
+
+export const TRASH_DAYS = 30;
+
+// ponytail: old rows go when someone deletes or opens the trash, no timer.
+function purgeTrash(db) {
+  db.prepare("DELETE FROM trash WHERE deleted_at < datetime('now', ?)").run(`-${TRASH_DAYS} days`);
+}
+
+// Moves the entry with its revisions and counters to the trash.
 export function deleteEntry(db, entryId) {
-  const r = db.prepare('DELETE FROM entries WHERE id = ? RETURNING collection_id').get(entryId);
-  if (r) bumpContentVersion(db, r.collection_id);
+  const row = db.prepare('SELECT * FROM entries WHERE id = ?').get(entryId);
+  if (!row) return;
+  const rows = (table) => JSON.stringify(db.prepare(`SELECT * FROM ${table} WHERE entry_id = ?`).all(entryId));
+  db.exec('SAVEPOINT delete_entry');
+  try {
+    purgeTrash(db);
+    db.prepare('INSERT INTO trash (collection_id, slug, entry, revisions, counters) VALUES (?, ?, ?, ?, ?)')
+      .run(row.collection_id, row.slug, JSON.stringify(row), rows('revisions'), rows('counters'));
+    db.prepare('DELETE FROM entries WHERE id = ?').run(entryId);
+    db.exec('RELEASE delete_entry');
+  } catch (err) {
+    db.exec('ROLLBACK TO delete_entry');
+    db.exec('RELEASE delete_entry');
+    throw err;
+  }
+  bumpContentVersion(db, row.collection_id);
+}
+
+export function trashCount(db, collectionId): number {
+  return db.prepare("SELECT COUNT(*) AS n FROM trash WHERE collection_id = ? AND deleted_at >= datetime('now', ?)").get(collectionId, `-${TRASH_DAYS} days`).n;
+}
+
+export function listTrash(db, collection, { limit = 100 }: { limit?: number } = {}) {
+  purgeTrash(db);
+  return db.prepare('SELECT id, slug, deleted_at, entry FROM trash WHERE collection_id = ? ORDER BY deleted_at DESC, id DESC LIMIT ?').all(collection.id, clampLimit(limit))
+    .map(({ entry, ...r }) => ({ ...r, label: entryLabel({ slug: r.slug, data: JSON.parse(JSON.parse(entry).data) }, collection) }));
+}
+
+// Puts an entry back as it was. It gets a new slug when the old one is taken,
+// and comes back as a draft when its go-live time passed in the trash or its
+// content no longer fits the collection.
+export function restoreEntry(db, collection, trashId) {
+  const t = db.prepare('SELECT * FROM trash WHERE id = ? AND collection_id = ?').get(trashId, collection.id);
+  if (!t) return null;
+  const { id: _, ...row } = JSON.parse(t.entry);
+  const now = sqlUtc(new Date().toISOString());
+  const missed = row.published_at > t.deleted_at && row.published_at <= now;
+  if (row.status === 'published' && (missed || validateEntryData(collection, JSON.parse(row.data), { db }).length)) {
+    Object.assign(row, { status: 'draft', published_data: null, published_at: null, go_live: 0 });
+  }
+  row.slug = uniqueSlug(t.slug, (s) => !!getEntry(db, collection.id, s));
+  if (row.published_data && row.slug !== t.slug) {
+    const live = JSON.parse(row.published_data);
+    if (live.slug === t.slug) row.published_data = JSON.stringify({ ...live, slug: row.slug });
+  }
+  const insert = (table, r) => db.prepare(`INSERT INTO ${table} (${Object.keys(r).join(', ')}) VALUES (${Object.keys(r).map(() => '?').join(', ')})`).run(...Object.values(r));
+  db.exec('SAVEPOINT restore_entry');
+  let entryId;
+  try {
+    entryId = insert('entries', row).lastInsertRowid;
+    for (const { id: _id, ...r } of JSON.parse(t.revisions)) insert('revisions', { ...r, entry_id: entryId });
+    for (const r of JSON.parse(t.counters)) insert('counters', { ...r, entry_id: entryId });
+    db.prepare('DELETE FROM trash WHERE id = ?').run(t.id);
+    db.exec('RELEASE restore_entry');
+  } catch (err) {
+    db.exec('ROLLBACK TO restore_entry');
+    db.exec('RELEASE restore_entry');
+    throw err;
+  }
+  bumpContentVersion(db, collection.id);
+  return getEntryById(db, entryId);
 }
 
 // ---- Revisions -----------------------------------------------------------
@@ -878,9 +1060,10 @@ const jsonPath = (name) => `$."${name}"`;
 // fragments with every name and value bound. An unknown field is an error, so a
 // typo cannot silently return the whole collection.
 // ponytail: json_extract scan per uncached request, expression indexes if a big collection needs it.
-export function listQuery(fields, { filters = [], sort = '' }: { filters?: [string, any][]; sort?: string } = {}) {
+export function listQuery(fields, { filters = [], sort = '', q = '' }: { filters?: [string, any][]; sort?: string; q?: string } = {}) {
   const where: string[] = [];
   const args: any[] = [];
+  if (q) { where.push("(published_data LIKE ? ESCAPE '\\' OR slug LIKE ? ESCAPE '\\')"); const like = `%${likeEscape(q)}%`; args.push(like, like); }
   for (const [name, raw] of filters) {
     const f = fields.find((x) => x.name === name);
     if (!f || NOT_FILTERABLE.has(f.type)) throw new QueryError(`Cannot filter by "${name}". Filterable fields: ${fields.filter((x) => !NOT_FILTERABLE.has(x.type)).map((x) => x.name).join(', ') || 'none'}.`);
@@ -993,6 +1176,19 @@ export function listPublished(db, collectionId, { limit = 50, offset = 0, update
     )
     .all(...args, ...(query?.orderArgs ?? []), clampLimit(limit), Math.max(0, Math.floor(Number(offset) || 0)))
     .map(publicItem);
+}
+
+// Latest saved version of entries in any state (write scope only), with the
+// same filters as the published list.
+export function listSaved(db, collectionId, { status = 'all', limit = 50, offset = 0, updatedSince = '', query, sorted = false }: any) {
+  const saved = (sql) => sql.replaceAll('published_data', 'data');
+  const where = ['collection_id = ?', ...(STATE_SQL[status] ? [STATE_SQL[status]] : []), ...query.where.map(saved)];
+  const args = [collectionId, ...query.args];
+  if (updatedSince) { where.push('updated_at > ?'); args.push(sqlUtc(updatedSince)); }
+  const order = sorted ? saved(query.order) : status === 'scheduled' ? 'published_at, id' : 'updated_at DESC, id';
+  return db.prepare(`SELECT * FROM entries WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ? OFFSET ?`)
+    .all(...args, ...query.orderArgs, clampLimit(limit), Math.max(0, Math.floor(Number(offset) || 0)))
+    .map(parseEntry);
 }
 
 // Entries published with a future date. Folded into the API ETag so a cached

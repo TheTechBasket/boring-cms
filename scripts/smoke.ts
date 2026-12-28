@@ -15,7 +15,7 @@ import { createApp } from '../server.ts';
 import { openCoreDb } from '../lib/db.ts';
 import { getProjectBySlug, getSettingValue, getUserByEmail, createSession } from '../lib/store.ts';
 import { signValue } from '../lib/crypto.ts';
-import { getCollection, getEntry, listRevisions } from '../lib/content.ts';
+import { createEntry, getCollection, getEntry, listRevisions } from '../lib/content.ts';
 import { toolCatalog } from '../lib/mcp.ts';
 
 let webhookServer: any = null;
@@ -232,8 +232,8 @@ async function main() {
   await req('POST', `/admin/projects/${slug}/collections/blog-posts/fields/remove`, { form: { field: 'content' } });
 
   // Collection page lists the built-in system fields.
-  const collPageHtml = await (await req('GET', `/admin/projects/${slug}/collections/blog-posts`)).text();
-  assert.ok(collPageHtml.includes('built-in'), 'fields editor should show built-in system field rows');
+  const collPageHtml = await (await req('GET', `/admin/projects/${slug}/collections/blog-posts?view=fields`)).text();
+  assert.ok(collPageHtml.includes('Built-in fields'), 'fields editor should show built-in system field rows');
   const subtitleField = collection.fields[0];
   assert.equal(subtitleField.maxlength, undefined, 'blank option value should clear the stored constraint');
   assert.equal(subtitleField.required, undefined, 'unchecked required should clear the flag');
@@ -456,9 +456,10 @@ async function main() {
   assert.ok(upWriteKey, 'write-scope API key should appear once');
 
   // 9a-2. Project export + restore round-trip (backup / disaster recovery).
-  const dump: any = await (await fetch(`${base}/api/v1/${slug}/export`, { headers: { Authorization: `Bearer ${apiKey}` } })).json();
+  const dump: any = await (await fetch(`${base}/api/v1/${slug}/export`, { headers: { Authorization: `Bearer ${upWriteKey}` } })).json();
   assert.ok(dump.schema && Array.isArray(dump.collections), 'export dump carries schema + collections');
   assert.equal((await fetch(`${base}/api/v1/${slug}/export`)).status, 401, 'export requires a key');
+  assert.equal((await fetch(`${base}/api/v1/${slug}/export`, { headers: { Authorization: `Bearer ${apiKey}` } })).status, 403, 'export holds drafts, so a read key is refused');
   const importReadKey = await fetch(`${base}/api/v1/${slug}/import`, {
     method: 'POST', headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, body: '{}',
   });
@@ -620,7 +621,7 @@ async function main() {
     const versionAfterRemove = (await fetch(`${base}/api/v1/${slug}/blog-posts`, { headers: { Authorization: `Bearer ${apiKey}` } })).headers.get('etag');
     assert.notEqual(versionAfterRemove, versionBeforeRemove, 'content_version should bump on field removal');
 
-    const archivedPageHtml = await (await req('GET', `/admin/projects/${slug}/collections/blog-posts`)).text();
+    const archivedPageHtml = await (await req('GET', `/admin/projects/${slug}/collections/blog-posts?view=fields`)).text();
     assert.ok(archivedPageHtml.includes('Archived fields'), 'collection page should list archived fields after a removal');
 
     const restoreDenied = await mcpTool(upWriteKey, 'restore_field', { collection: 'blog-posts', field: 'no-such-field' });
@@ -647,7 +648,7 @@ async function main() {
       form: { label: 'Priority', type: 'number', required: '1' },
     });
     assert.equal(guardBlocked.status, 400, 'HTTP field add violating existing entries should render 400');
-    assert.ok((await guardBlocked.text()).includes('Apply anyway'), 'blocked HTTP add should offer the force retry');
+    assert.ok((await guardBlocked.text()).includes('Save even if existing entries'), 'blocked HTTP add should offer the force retry');
     const guardForced = await req('POST', `/admin/projects/${slug}/collections/blog-posts/fields/add`, {
       form: { label: 'Priority', type: 'number', required: '1', force: '1' },
     });
@@ -671,10 +672,10 @@ async function main() {
   assert.equal(editedEntry.has_unpublished_changes, true, 'editing a published entry sets has_unpublished_changes');
   const liveRead = JSON.parse((await mcpTool(apiKey, 'get_entry', { collection: 'blog-posts', slug: 'dirty-demo' })).content[0].text);
   assert.ok(liveRead.body === 'live' && liveRead.has_unpublished_changes === undefined, 'default get_entry serves published data with no authoring flag');
-  const draftRead = JSON.parse((await mcpTool(apiKey, 'get_entry', { collection: 'blog-posts', slug: 'dirty-demo', draft: true })).content[0].text);
+  const draftRead = JSON.parse((await mcpTool(upWriteKey, 'get_entry', { collection: 'blog-posts', slug: 'dirty-demo', draft: true })).content[0].text);
   assert.ok(draftRead.body === 'edited' && draftRead.has_unpublished_changes === true, 'draft get_entry shows the edited value and the flag');
   await mcpTool(upWriteKey, 'publish_entry', { collection: 'blog-posts', slug: 'dirty-demo' });
-  const cleanRead = JSON.parse((await mcpTool(apiKey, 'get_entry', { collection: 'blog-posts', slug: 'dirty-demo', draft: true })).content[0].text);
+  const cleanRead = JSON.parse((await mcpTool(upWriteKey, 'get_entry', { collection: 'blog-posts', slug: 'dirty-demo', draft: true })).content[0].text);
   assert.ok(cleanRead.has_unpublished_changes === undefined, 'republish clears has_unpublished_changes');
   await mcpTool(upWriteKey, 'delete_entry', { collection: 'blog-posts', slug: 'dirty-demo' });
 
@@ -980,7 +981,7 @@ async function main() {
   assert.equal(storageDelete.status, 302, 'storage delete should redirect');
   assert.equal(getSettingValue(app.coreDb, masterKey, { scope: 'global', key: 'storage_r2-main' }), null, 'deleted storage blob should be gone');
 
-  const iconRes = await req('POST', `/admin/projects/${slug}/rename`, { form: { name: 'Demo Project', icon: '🚀' } });
+  const iconRes = await req('POST', `/admin/projects/${slug}/rename`, { form: { name: 'Demo Project', logo: '🚀' } });
   assert.equal(iconRes.status, 302, 'rename with icon should redirect');
   const listHtml = await (await req('GET', '/admin/projects')).text();
   assert.ok(listHtml.includes('🚀'), 'projects list should show the icon');
@@ -1240,7 +1241,8 @@ async function main() {
     assert.equal((await rest('/sched-demo')).status, 404, 'scheduled entry is a 404 on the public single read');
     assert.ok(!JSON.stringify(await (await rest('')).json()).includes('sched-demo'), 'scheduled entry is absent from the public list');
     assert.ok((await tool(apiKey, 'get_entry', { collection: 'blog-posts', slug: 'sched-demo' })).err, 'MCP published read hides a scheduled entry');
-    const draftRead = await tool(apiKey, 'get_entry', { collection: 'blog-posts', slug: 'sched-demo', draft: true });
+    assert.ok((await tool(apiKey, 'get_entry', { collection: 'blog-posts', slug: 'sched-demo', draft: true })).err, 'reading a draft needs a write key');
+    const draftRead = await tool(writeKey, 'get_entry', { collection: 'blog-posts', slug: 'sched-demo', draft: true });
     assert.equal(draftRead.out.status, 'scheduled', 'draft read reports scheduled');
     const listed = await tool(writeKey, 'list_scheduled', { collection: 'blog-posts' });
     assert.ok(listed.out.some((r: any) => r.slug === 'sched-demo' && r.publish_at === at), 'list_scheduled shows the entry with its time');
@@ -1260,10 +1262,23 @@ async function main() {
     const badForm = await req('POST', `/admin/projects/${slug}/collections/blog-posts/sched-demo/publish`, { form: { publish_at: 'garbage' } });
     assert.equal(badForm.status, 400, 'admin publish with an invalid date is 400');
 
+    // Scheduling announces nothing; going live fires entry.publish exactly once.
+    app.goLiveTick();
+    assert.equal(await waitForWebhook((e) => e.body?.slug === 'sched-demo', 150), null, 'no webhook while an entry is only scheduled');
+
     // Time passes with no write: the ETag must still flip and the entry appear.
     projectDb.prepare("UPDATE entries SET published_at = datetime('now', '-1 second') WHERE slug = 'sched-demo'").run();
     const after = await listEtag();
     assert.notEqual(after, before, 'ETag changes when a scheduled entry goes live');
+    // The clock was moved by hand here, so make the tick look again.
+    await tool(writeKey, 'update_entry', { collection: 'blog-posts', slug: 'sched-demo', data: { body: 'later!' } });
+    await tool(writeKey, 'create_entry', { collection: 'blog-posts', slug: 'tick-nudge', data: { body: 'x' }, publish: true });
+    app.goLiveTick();
+    assert.ok(await waitForWebhook((e) => e.body?.event === 'entry.publish' && e.body?.slug === 'sched-demo'), 'go-live fires entry.publish');
+    app.goLiveTick();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(webhookEvents.filter((e: any) => e.body?.slug === 'sched-demo').length, 1, 'go-live fires once');
+    await tool(writeKey, 'delete_entry', { collection: 'blog-posts', slug: 'tick-nudge' });
     assert.equal((await rest('', { 'If-None-Match': before })).status, 200, 'stale ETag revalidates to 200 after go-live');
     assert.equal((await rest('/sched-demo')).status, 200, 'entry is served once its time passes');
     assert.ok((await (await rest('?updated_since=2000-01-01T00:00:00Z')).text()).includes('sched-demo'), 'updated_since returns the entry');
@@ -1273,10 +1288,82 @@ async function main() {
     // Export carries the go-live time.
     await tool(writeKey, 'create_entry', { collection: 'blog-posts', slug: 'sched-rt', data: { body: 'rt' } });
     await tool(writeKey, 'publish_entry', { collection: 'blog-posts', slug: 'sched-rt', at });
-    const exported = JSON.stringify(await (await fetch(`${base}/api/v1/${slug}/export`, { headers: { Authorization: `Bearer ${apiKey}` } })).json());
+    const exported = JSON.stringify(await (await fetch(`${base}/api/v1/${slug}/export`, { headers: { Authorization: `Bearer ${writeKey}` } })).json());
     assert.ok(exported.includes('sched-rt') && exported.includes(at), 'export carries published_at for a scheduled entry');
     await tool(writeKey, 'delete_entry', { collection: 'blog-posts', slug: 'sched-rt' });
     await tool(writeKey, 'delete_entry', { collection: 'blog-posts', slug: 'sched-demo' });
+  }
+
+  // Finding drafts, overwrite protection, and the trash.
+  {
+    const c = { collection: 'blog-posts' };
+    const tool = async (key: string, name: string, args: any) => {
+      const j: any = await (await rpc(key, 'tools/call', { name, arguments: { ...c, ...args } })).json();
+      const text = j.result?.content?.[0]?.text;
+      const err = !!j.error || !!j.result?.isError;
+      return { err, out: !err && text ? JSON.parse(text) : (text ?? j.error?.message) };
+    };
+    const admin = `/admin/projects/${slug}/collections/blog-posts`;
+    await tool(writeKey, 'create_entry', { slug: 'draft-find', data: { body: 'zebra 100% draft' } });
+    await tool(writeKey, 'create_entry', { slug: 'live-find', data: { body: 'zebra live' }, publish: true });
+    await tool(writeKey, 'update_entry', { slug: 'live-find', data: { body: 'giraffe saved' } });
+    const slugs = async (key: string, args: any) => (await tool(key, 'list_entries', args)).out.map((e: any) => e.slug).sort();
+    assert.deepEqual(await slugs(writeKey, { status: 'all', q: 'zebra' }), ['draft-find']);
+    assert.deepEqual(await slugs(writeKey, { status: 'draft', q: '100%' }), ['draft-find']);
+    assert.deepEqual(await slugs(apiKey, { q: 'ZEBRA' }), ['live-find']);
+    assert.deepEqual(await slugs(apiKey, { q: 'giraffe' }), [], 'a read key cannot search unpublished edits');
+    for (const status of ['draft', 'scheduled', 'all']) assert.ok((await tool(apiKey, 'list_entries', { status })).err, `read key cannot list ${status}`);
+    assert.ok((await tool(writeKey, 'list_entries', { status: 'nope' })).err);
+
+    const read = (await tool(writeKey, 'get_entry', { slug: 'draft-find', draft: true })).out;
+    const page = await (await req('GET', `${admin}/draft-find`)).text();
+    const opened = page.match(/name="entry_version" value="([0-9a-f]+)"/)![1];
+    assert.equal(opened, read.entry_version);
+    const saved = await tool(writeKey, 'update_entry', { slug: 'draft-find', data: { body: 'agent text' }, if_version: read.entry_version });
+    assert.equal(saved.err, false);
+    assert.ok((await tool(writeKey, 'update_entry', { slug: 'draft-find', data: { body: 'stale' }, if_version: read.entry_version })).err, 'stale if_version is refused');
+    const clash = await req('POST', `${admin}/draft-find`, { form: { field_body: 'my text', entry_version: opened } });
+    const clashPage = await clash.text();
+    assert.equal(clash.status, 409);
+    assert.ok(clashPage.includes('my text') && clashPage.includes(saved.out.entry_version), 'typed text and the new version come back');
+    assert.equal((await tool(writeKey, 'get_entry', { slug: 'draft-find', draft: true })).out.body, 'agent text', 'nothing was overwritten');
+    assert.equal((await req('POST', `${admin}/draft-find`, { form: { field_body: 'my text', entry_version: saved.out.entry_version } })).status, 302);
+
+    // Trash: gone from the API, back with its history, once.
+    const rest = (s: string) => fetch(`${base}/api/v1/${slug}/blog-posts/${s}`, { headers: { Authorization: `Bearer ${apiKey}` } });
+    const history = projectDb.prepare("SELECT count(*) AS n FROM revisions WHERE entry_id = (SELECT id FROM entries WHERE slug = 'live-find')").get().n;
+    assert.ok(history > 0);
+    await tool(writeKey, 'delete_entry', { slug: 'live-find' });
+    assert.equal((await rest('live-find')).status, 404);
+    assert.ok((await tool(apiKey, 'list_trash', {})).err, 'the trash needs a write key');
+    const row = (await tool(writeKey, 'list_trash', {})).out.find((r: any) => r.slug === 'live-find');
+    assert.match(await (await req('GET', `${admin}?view=trash`)).text(), /Restore/);
+    assert.deepEqual((await tool(writeKey, 'restore_entry', { id: row.id })).out, { slug: 'live-find', status: 'published' });
+    assert.equal((await rest('live-find')).status, 200);
+    assert.equal(projectDb.prepare("SELECT count(*) AS n FROM revisions WHERE entry_id = (SELECT id FROM entries WHERE slug = 'live-find')").get().n, history);
+    assert.ok((await tool(writeKey, 'restore_entry', { id: row.id })).err, 'an entry restores once');
+
+    // The slug was taken meanwhile: a new one, also in what the API serves.
+    await tool(writeKey, 'delete_entry', { slug: 'live-find' });
+    await tool(writeKey, 'create_entry', { slug: 'live-find', data: { body: 'new' }, publish: true });
+    const again = projectDb.prepare("SELECT id FROM trash WHERE slug = 'live-find'").get().id;
+    const back = await req('POST', `${admin}/trash/restore`, { form: { id: again } });
+    const newSlug = back.headers.get('location')!.split('/').pop()!;
+    assert.notEqual(newSlug, 'live-find');
+    assert.equal(((await (await rest(newSlug)).json()) as any).slug, newSlug);
+
+    // A go-live time that passed in the trash must not publish by surprise.
+    await tool(writeKey, 'publish_entry', { slug: 'draft-find', at: new Date(Date.now() + 3600_000).toISOString() });
+    await tool(writeKey, 'delete_entry', { slug: 'draft-find' });
+    projectDb.prepare("UPDATE trash SET deleted_at = datetime('now', '-2 days'), entry = json_set(entry, '$.published_at', datetime('now', '-1 day')) WHERE slug = 'draft-find'").run();
+    const missed = projectDb.prepare("SELECT id FROM trash WHERE slug = 'draft-find'").get().id;
+    assert.equal((await tool(writeKey, 'restore_entry', { id: missed })).out.status, 'draft');
+
+    // 30 days later it is gone.
+    await tool(writeKey, 'delete_entry', { slug: 'draft-find' });
+    projectDb.prepare("UPDATE trash SET deleted_at = datetime('now', '-31 days') WHERE slug = 'draft-find'").run();
+    assert.ok(!(await tool(writeKey, 'list_trash', {})).out.some((r: any) => r.slug === 'draft-find'));
+    for (const s of ['live-find', newSlug]) await tool(writeKey, 'delete_entry', { slug: s });
   }
 
   const del: any = await (
@@ -1627,10 +1714,63 @@ async function main() {
     assert.equal(clamped.maxKeys, 1024, 'maxKeys above the cap clamps to 1024');
     const cmEditor = await (await req('GET', `/admin/projects/${slug}/collections/blog-posts/cm-demo`)).text();
     assert.ok(cmEditor.includes('Keyed counter map') && cmEditor.includes('up to 64'), 'entry editor shows the server-managed notice');
-    const cmColl = await (await req('GET', `/admin/projects/${slug}/collections/blog-posts`)).text();
+    const cmColl = await (await req('GET', `/admin/projects/${slug}/collections/blog-posts?view=fields`)).text();
     assert.ok(cmColl.includes('name="maxKeys"') && cmColl.includes('<option value="countermap"'), 'field editor offers countermap and maxKeys');
     await tool(writeKey, 'delete_entry', { collection: 'blog-posts', slug: 'cm-empty' });
     await tool(writeKey, 'delete_entry', { collection: 'blog-posts', slug: 'cm-demo' });
+  }
+
+  // A site address becomes the project's stored logo.
+  {
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+    const site = http.createServer((rq, rs) => {
+      if (rq.url === '/touch.png') return rs.writeHead(200, { 'Content-Type': 'image/png' }).end(png);
+      if (rq.url === '/') return rs.writeHead(200, { 'Content-Type': 'text/html' }).end('<link rel="icon" href="/missing.svg"><link rel=apple-touch-icon href=/touch.png>');
+      rs.writeHead(404).end();
+    });
+    await new Promise<void>((r) => site.listen(0, '127.0.0.1', () => r()));
+    const address = `http://127.0.0.1:${(site.address() as any).port}`;
+    assert.equal((await req('POST', `/admin/projects/${slug}/rename`, { form: { name: 'Demo Project', logo: `${address}/` } })).status, 302);
+    const src = /<img src="(\/admin\/projects\/[^"]+\/logo\?v=[^"]+)"/.exec(await (await req('GET', '/admin/projects')).text())![1];
+    const img = await req('GET', src);
+    assert.equal(img.headers.get('content-type'), 'image/png');
+    assert.ok(Buffer.from(await img.arrayBuffer()).equals(png));
+    assert.equal((await fetch(base + src, { redirect: 'manual' })).status, 302, 'the logo needs a login');
+    site.close();
+    const bad = await req('POST', `/admin/projects/${slug}/rename`, { form: { name: 'Demo Project', logo: `${address}/gone` } });
+    assert.equal(bad.status, 400, 'a site that does not answer is reported');
+    await req('POST', `/admin/projects/${slug}/rename`, { form: { name: 'Demo Project', logo: '' } });
+    assert.ok(!(await (await req('GET', '/admin/projects')).text()).includes(src), 'an empty logo goes back to the default tile');
+  }
+
+  // Admin scheduling: fill a day with a draft, then move it.
+  {
+    const list = `/admin/projects/${slug}/collections/blog-posts`;
+    const db = app.projectDbs.get(slug);
+    const col = getCollection(db, 'blog-posts');
+    const draft = createEntry(db, col, { slug: 'sched-me', data: {} });
+    const dayPage = await (await req('GET', `${list}?day=2099-03-01`)).text();
+    assert.ok(dayPage.includes('Schedule a draft') && dayPage.includes('value="sched-me"'), 'an empty day offers the drafts');
+    assert.equal((await req('POST', `${list}/schedule/add`, { form: { entry: 'sched-me', publish_at: '2001-01-01T00:00' } })).status, 400, 'a past time is refused');
+    assert.equal((await req('POST', `${list}/schedule/add`, { form: { entry: 'sched-me', publish_at: '2099-03-01T06:00' } })).status, 302);
+    assert.equal((await req('POST', `${list}/schedule/move`, { form: { entry: 'sched-me', days: '2', direction: 'later' } })).status, 200);
+    assert.equal(getEntry(db, col.id, 'sched-me').published_at, '2099-03-03 06:00:00');
+    const cal = await (await req('GET', `${list}?view=calendar&month=2099-03`)).text();
+    assert.ok(cal.includes('March 2099') && cal.includes('/blog-posts/sched-me"'), 'the calendar shows the month and its entries');
+    assert.equal((await req('GET', `${list}?view=calendar&month=2099-13`)).status, 200, 'an impossible month falls back to this month');
+    const home = await (await req('GET', '/admin/projects')).text();
+    assert.ok(home.includes('requests today') && home.includes('sched-me'), 'home shows traffic and what goes live next');
+    assert.ok(app.stats.allTime().n > 0, 'API requests are counted');
+    assert.equal((await req('POST', `${list}/schedule/move`, { form: { days: '2', direction: 'later' } })).status, 400, 'moving nothing is an error');
+    assert.equal((await req('GET', `${list}?day=2099-99-99`)).status, 200, 'an impossible day falls back to the list');
+    // Editor side panel: change the time, or go live at once.
+    const publish = `${list}/sched-me/publish`;
+    assert.equal((await req('POST', publish, { form: { when: 'later', publish_at: '' } })).status, 400, 'scheduling needs a time');
+    assert.equal((await req('POST', publish, { form: { when: 'later', publish_at: '2099-04-01T06:00' } })).status, 302);
+    assert.equal(getEntry(db, col.id, 'sched-me').published_at, '2099-04-01 06:00:00', 'the new time is saved');
+    assert.equal((await req('POST', publish, { form: { when: 'now', publish_at: '2099-04-01T06:00' } })).status, 302);
+    assert.ok(getEntry(db, col.id, 'sched-me').published_at < '2099', 'publish now ignores the time in the form');
+    db.prepare('DELETE FROM entries WHERE id = ?').run(draft.id);
   }
 
   const badDelete = await req('POST', `/admin/projects/${slug}/delete`, {

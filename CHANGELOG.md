@@ -2,6 +2,34 @@
 
 Version to version upgrade notes. Newest first. Upgrades are `git pull` plus a restart; per-project SQLite migrations apply automatically on the next open of each project database.
 
+## 0.28.0 (2026-12-28)
+
+Admin
+
+- New homepage: requests today against yesterday, response times, traffic per project, what goes live next, and server health.
+- New menu: a project strip with site logos, collections with counts, and a layout that works on phones.
+- Collections have three views: List with status tabs, Calendar with published and scheduled entries, and Patterns (when you publish, by weekday, hour and month, filtered by author or any repeating field).
+- Schedule a draft straight from an empty calendar day, and move several scheduled entries at once.
+- Entry editor: title and Save stay on screen, Ctrl+S or Cmd+S saves, leaving with unsaved text asks first, and published entries with waiting edits say so. The page no longer scrolls sideways on phones.
+- Change the time of a scheduled entry, or publish it at once, from the editor. The article box shows a word count.
+- Settings, API keys, account, fields, media, and import and export share one clear layout with shorter text. Endpoints are folded until you need them.
+- Project logo: enter your site address in Settings and the icon is fetched once and stored.
+- Icons are now from the Carbon set.
+
+Content
+
+- **Trash:** deleting an entry, also over MCP, keeps it with its revisions for 30 days. Restore it from the collection page or with the new MCP tools `list_trash` and `restore_entry`.
+- **Overwrite protection:** the editor refuses to save over a version you have not seen and keeps your text. MCP: pass `if_version` to `update_entry`, with the `entry_version` from `get_entry` `draft: true`.
+- MCP `list_entries` takes `q` (text search) and, with a write key, `status`: `draft`, `scheduled` or `all`.
+
+Changed behavior, check before you upgrade
+
+- **Reading drafts over MCP needs a write key.** `get_entry` with `draft: true` used to accept a read key.
+- **`GET /export` needs a write key**, since it includes drafts. Backup scripts that use a read key get a 403: give them a write key.
+- **`entry.publish` now fires when a scheduled entry goes live**, within 30 seconds, not when you schedule it. Scheduling an entry that was live fires `entry.unpublish`.
+
+Database: two core and two project migrations, applied automatically. Older versions still open the databases, but do not show the trash.
+
 ## 0.27.0 (2026-12-27)
 
 - New `boring-cms backup` and `boring-cms restore`: a full copy of every database and the local media, taken while the server runs. Restore shows what will change first, keeps the current data for undo, and handles schema changes, older versions and another `SECRET_KEY`. `SECRET_KEY` is never copied.

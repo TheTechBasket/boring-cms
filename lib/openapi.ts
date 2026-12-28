@@ -158,7 +158,7 @@ export function buildOpenApi({ origin, project, rateLimit = 0, counterLimit = 0 
       get: { tags: ['schema'], summary: 'Field type introspection', security: BEARER, responses: { 200: jsonResponse('Value shape and accepted options per field type.'), 401: ERR('Unauthorized.') } },
     },
     [p('/export')]: {
-      get: { tags: ['transfer'], summary: 'Export the whole project', security: BEARER, description: 'Schema plus every entry (drafts included, scheduled go-lives preserved). Round-trips into POST /import.', responses: { 200: jsonResponse('Project dump.'), 401: ERR('Unauthorized.') } },
+      get: { tags: ['transfer'], summary: 'Export the whole project', security: BEARER, 'x-scope': 'write', description: 'Write scope. Schema plus every entry (drafts included, scheduled go-lives preserved). Round-trips into POST /import.', responses: { 200: jsonResponse('Project dump.'), 401: ERR('Unauthorized.') } },
     },
     [p('/import')]: {
       post: {
@@ -203,7 +203,7 @@ export function buildOpenApi({ origin, project, rateLimit = 0, counterLimit = 0 
   for (const tool of toolCatalog) {
     paths[p(`/call/${tool.name}`)] = {
       post: {
-        tags: ['tools'], summary: tool.description.split('.')[0], operationId: `call_${tool.name}`,
+        tags: ['tools'], summary: tool.description.split(/\.(?:\s+(?=[A-Z])|$)/)[0], operationId: `call_${tool.name}`,
         security: BEARER, 'x-rate-limit': keyLimit, 'x-scope': tool.scope,
         description: `${tool.description}${tool.scope === 'write' ? ' Requires a write-scope key.' : ' Works with any key.'} Also callable over MCP as the "${tool.name}" tool with the same arguments.`,
         requestBody: { required: true, content: { 'application/json': { schema: tool.inputSchema } } },

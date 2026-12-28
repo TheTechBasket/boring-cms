@@ -189,12 +189,6 @@ details[data-popover][open] > .popover-panel {
 	button:active {
 		transform: none;
 	}
-	.admin-sidebar {
-		transition: none;
-	}
-	.nav-toggle-btn svg {
-		transition: none;
-	}
 }
 
 /* Touch input: enlarge tap targets to the 44px guideline on coarse pointers
@@ -209,106 +203,55 @@ details[data-popover][open] > .popover-panel {
 	}
 }
 
-/* ===== Collapsible sidebar =================================================
-   One state (`.nav-collapsed` on <html>), one toggle, both breakpoints.
-   Expanded = full labelled panel; collapsed = icon rail. Desktop keeps the
-   panel/rail inline and reflows the content; phone pins the rail and slides
-   the expanded panel over the content with a scrim. The collapsed state is
-   applied before paint by the head script (and forced on phones there), so
-   there is no flash and no separate mobile-drawer mechanism. */
-.admin-sidebar {
-	width: 15rem;
-	overflow-x: hidden;
-	overflow-y: auto;
-	/* ponytail: width animates layout, but it is one element on an explicit
-	   user toggle (not a loop or scroll), so the reflow cost is bounded and
-	   acceptable. Disabled under prefers-reduced-motion below. */
-	transition: width 0.2s ease;
-}
-.nav-scrim {
+/* ===== Navigation ==========================================================
+   Wide: project rail plus panel, sticky; .nav-collapsed on <html> hides the
+   panel. Phone: a top bar, and the same rail and panel as a drawer over a
+   scrim. The head script sets .nav-collapsed before paint (always on phones),
+   so nothing flashes. */
+.nav-scrim,
+.nav-show {
 	display: none;
 }
-
-/* Rail: hide labels, center the icons. Same rules feed desktop-collapsed and
-   the phone rail (phone is forced collapsed on load). */
-.nav-collapsed .nav-label,
-.nav-collapsed .nav-grouplabel,
-.nav-collapsed .nav-version,
-.nav-collapsed .nav-brand-text,
-.nav-collapsed .nav-switch-chev {
-	display: none;
-}
-.nav-collapsed .nav-item,
-.nav-collapsed .nav-brand {
-	justify-content: center;
-	padding-inline: 0;
-	gap: 0;
-}
-.nav-collapsed .nav-toggle-btn {
-	margin-left: 0;
-}
-/* The rail cannot fit the brand mark and the toggle side by side
-   (they overlap); stack them so the rail header reads mark-over-toggle. */
-.nav-collapsed .nav-brand {
+.admin-shell-home {
 	flex-direction: column;
-	gap: 0.5rem;
-	padding-block: 0.5rem;
 }
-/* Rail breathing room: the expanded panel's p-3 leaves only ~32px of content
-   inside the rail, which squeezes the project avatar and hover boxes. Slimmer
-   inline padding plus the 4rem rail width below gives controls ~52px. */
-.nav-collapsed .admin-sidebar {
-	padding-inline: 0.375rem;
-}
-
-/* The toggle icon points at the panel; flip it on the rail so it reads as
-   "expand". Transition the glyph, not the sidebar width alone. */
-.nav-toggle-btn svg {
-	transition: transform 0.2s ease;
-}
-.nav-collapsed .nav-toggle-btn svg {
-	transform: scaleX(-1);
-}
-
-/* Active row: tint just the icon with the utility blue so the current page
-   reads at a glance without a heavy fill fighting the black nav. */
-.nav-item[aria-current="page"] [aria-hidden="true"] {
-	color: var(--primary);
-}
-.nav-collapsed .nav-switch-av {
-	left: 50%;
-	transform: translate(-50%, -50%);
-}
-.nav-collapsed .nav-switch select {
-	color: transparent;
-	padding-inline: 0;
+.admin-shell-home .admin-main > div {
+	margin-inline: auto;
 }
 
 @media (min-width: 768px) {
 	.admin-sidebar {
 		position: sticky;
 		top: 0;
-		height: 100vh;
+		height: 100dvh;
 	}
-	.nav-collapsed .admin-sidebar {
-		width: 4rem;
+	.nav-collapsed .nav-panel {
+		display: none;
+	}
+	.nav-collapsed .nav-show {
+		display: inline-flex;
+		position: fixed;
+		top: 0.75rem;
+		left: 4.25rem;
+		z-index: 20;
+	}
+	.nav-collapsed .nav-show ~ .admin-main {
+		padding-left: 4rem;
 	}
 }
 
 @media (max-width: 767px) {
+	.admin-shell {
+		flex-direction: column;
+	}
 	.admin-sidebar {
 		position: fixed;
 		inset: 0 auto 0 0;
-		height: 100vh;
 		z-index: 40;
-		box-shadow: 2px 0 12px rgb(0 0 0 / 0.3);
+		box-shadow: 2px 0 16px rgb(0 0 0 / 0.35);
 	}
 	.nav-collapsed .admin-sidebar {
-		width: 4rem;
-		box-shadow: none;
-	}
-	.admin-main {
-		padding-left: 5rem;
+		display: none;
 	}
 	html:not(.nav-collapsed) .nav-scrim {
 		display: block;

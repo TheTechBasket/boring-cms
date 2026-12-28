@@ -52,8 +52,9 @@ Each project is its own SQLite database. You define collections with
 custom fields:
 
 - **Field types:** text, markdown, number, boolean, date, datetime, json, image, relation, counter, countermap
-- **Options per field:** required, unique, localized, hidden, read-only
+- **Options per field:** required, unique, default value, help text, placeholder, and limits per type
 - **Revisions:** field-level diffs with configurable retention, atomic revert to any prior version
+- **Trash:** deleted entries can be restored for 30 days
 - **Draft/publish:** edits stay in draft until you publish; the API serves the published snapshot
 
 See [GUIDE.md](GUIDE.md) for every field type, the counter field with drop-in scripts for likes, views, polls and quizzes, and API usage.
@@ -138,8 +139,8 @@ In a git checkout, use `node lib/backup.ts` in place of `npx boring-cms`.
 ### Export and import one project
 
 ```bash
-# Export (read-scope key)
-curl -H "Authorization: Bearer yn_..." \
+# Export (write-scope key: drafts are included)
+curl -f -H "Authorization: Bearer yn_..." \
   http://localhost:3000/api/v1/<project>/export > backup.json
 
 # Restore: idempotent upsert by slug (write-scope key)
@@ -158,7 +159,7 @@ Each project is an MCP server at `POST /mcp/<project>` (Streamable HTTP),
 authenticated with Bearer API keys.
 
 - **Read scope:** `list_collections`, `list_entries`, `get_entry`
-- **Write scope:** full entry lifecycle (create, update, publish, unpublish, delete)
+- **Write scope:** drafts and scheduled entries, and the full entry lifecycle (create, update, publish, unpublish, delete, restore)
 - **Rate limit:** 60 requests/min per key (`429` with `Retry-After`)
 
 Agent edits are normal revertable revisions. The API keys page shows a
@@ -180,7 +181,8 @@ ready-to-paste config:
 
 Per-project webhook URL and optional HMAC secret under Project settings.
 Fires on `entry.publish`, `entry.unpublish`, `entry.delete` with a JSON
-payload (`event`, `project`, `collection`, `slug`, `at`). With a secret,
+payload (`event`, `project`, `collection`, `slug`, `at`). A scheduled entry
+fires `entry.publish` when it goes live, not when you schedule it. With a secret,
 includes an `X-Boring-Signature: sha256=<hex>` header. 10s timeout,
 2 retries, never blocks other requests.
 

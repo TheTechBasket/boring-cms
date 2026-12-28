@@ -270,7 +270,7 @@ Every project has its own base URL, `https://<host>/api/v1/<project>`, its own S
 | Change the schema | tools `create_collection`, `add_field`, `update_field`, `remove_field`, `apply_schema`, or `POST /schema` | write |
 | Filter, sort, expand | `GET /<collection>?filter[<field>]=x&sort=-<field>&include=<relation>` | read |
 | Files | `POST /media` (multipart) or `upload_media` | write |
-| Backup and restore | `GET /export`, `POST /import` | read to export, write to import |
+| Backup and restore | `GET /export`, `POST /import` | write |
 | Counter votes and totals | see The counter field | none for public fields |
 
 Behaviours worth knowing before you build:

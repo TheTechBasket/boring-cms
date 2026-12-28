@@ -2,7 +2,7 @@
 // across schema changes, versions and SECRET_KEYs. Exit 0 on success.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -12,7 +12,9 @@ import { createBackup, restoreBackup } from '../lib/backup.ts';
 import { applySchema } from '../lib/transfer.ts';
 import { compactIfBloated } from '../lib/db.ts';
 import { getProjectBySlug, getSettingValue, setSetting } from '../lib/store.ts';
-import { addCollectionField, createApiKey, createEntry, getCollection, getEntry, listEntries, publishEntry, removeCollectionField } from '../lib/content.ts';
+import { createStats, emptyTotals, addTotals, percentile, summarize } from '../lib/stats.ts';
+import { entryEditorPage } from '../lib/views.ts';
+import { addCollectionField, countEntries, createApiKey, createCollection, createEntry, getCollection, getEntry, listEntries, shiftScheduled, updateEntry, datedEntries, patternRows, postDate, publishEntry, removeCollectionField } from '../lib/content.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'boring-cms-content-'));
 const dataDir = path.join(root, 'data');
@@ -148,6 +150,100 @@ try {
   assert.equal(compactIfBloated(b), false);
   b.close();
   assert.ok(statSync(big).size < was / 4);
+
+  // Admin status filter: scheduled is its own state, never counted as published.
+  {
+    const db = app.projectDbs.get('site');
+    createCollection(db, 'Sched');
+    addCollectionField(db, 'sched', { name: 'title', label: 'Title', type: 'text' });
+    const col = getCollection(db, 'sched');
+    const add = (slug, at?) => { const e = createEntry(db, col, { slug, data: { title: slug } }); if (at !== undefined) publishEntry(db, e.id, { at }); };
+    add('s-draft'); add('s-live', ''); add('s-late', '2099-02-01T00:00:00Z'); add('s-soon', '2099-01-01T00:00:00Z');
+    const slugs = (status) => listEntries(db, col.id, { status }).map((e) => e.slug);
+    assert.deepEqual(slugs('draft'), ['s-draft']);
+    assert.deepEqual(slugs('published'), ['s-live']);
+    assert.deepEqual(slugs('scheduled'), ['s-soon', 's-late'], 'scheduled lists soonest first');
+    assert.equal(countEntries(db, col.id, { status: 'scheduled' }), 2);
+
+    // Moving changes the date only, keeps unpublished edits off the API, and is all or nothing.
+    const soon = getEntry(db, col.id, 's-soon');
+    updateEntry(db, soon, { data: { title: 'edited' } });
+    assert.equal(shiftScheduled(db, col.id, ['s-soon', 's-live', 'nope'], 7), 1, 'only scheduled entries move');
+    const moved = getEntry(db, col.id, 's-soon');
+    assert.equal(moved.published_at, '2099-01-08 00:00:00');
+    assert.equal(moved.published_data.title, 's-soon', 'edits stay unpublished');
+    assert.equal(listEntries(db, col.id, { status: 'scheduled', edited: true }).find((e) => e.slug === 's-soon').edited, true);
+    assert.throws(() => shiftScheduled(db, col.id, ['s-soon', 's-late'], -36500), /past/);
+    assert.equal(getEntry(db, col.id, 's-late').published_at, '2099-02-01 00:00:00', 'a refused move changes nothing');
+  }
+
+  // Calendar and patterns use an article's own date before the publish moment.
+  {
+    const db = new DatabaseSync(':memory:') as any;
+    for (const f of readdirSync(new URL('../migrations/project/', import.meta.url)).sort()) db.exec(readFileSync(new URL(`../migrations/project/${f}`, import.meta.url), 'utf8'));
+    const col = createCollection(db, 'Posts');
+    for (const [name, type] of [['title', 'text'], ['author', 'text'], ['published_at', 'datetime']]) addCollectionField(db, 'posts', { name, label: name, type });
+    const posts = getCollection(db, 'posts');
+    const add = (slug, data, at = '') => publishEntry(db, createEntry(db, posts, { slug, data }).id, { at });
+    add('old', { title: 'Old', author: 'a', published_at: '2020-05-04T10:00:00Z' });
+    add('old2', { title: 'Old 2', author: 'a', published_at: '2020-05-05T10:00:00Z' });
+    add('none', { title: 'None', author: 'b' });
+    add('later', { title: 'Later', author: 'b', published_at: '2020-05-06T10:00:00Z' }, '2099-05-04T10:00:00Z');
+    assert.deepEqual(datedEntries(db, posts, '2020-05-01', '2020-06-01').map((e) => e.label), ['Old', 'Old 2'], 'live entries sit on their own date');
+    assert.deepEqual(datedEntries(db, posts, '2099-05-01', '2099-06-01').map((e) => e.slug), ['later'], 'scheduled entries sit on the go-live time');
+    assert.equal(postDate({ data: {}, published_at: 'x' }), 'x');
+    assert.ok(db.prepare("EXPLAIN QUERY PLAN SELECT slug FROM entries WHERE collection_id = 1 AND status = 'published' AND COALESCE(NULLIF(json_extract(data, '$.published_at'), ''), NULLIF(json_extract(data, '$.published'), ''), NULLIF(json_extract(data, '$.date'), ''), published_at) >= '2020'").all().some((r) => r.detail.includes('idx_entries_post_date')), 'a month is read from the index');
+    assert.equal(patternRows(db, posts).rows.length, 3);
+  }
+
+  // Request stats: merge across flushes, percentile, live minutes, project delete.
+  {
+    let now = Date.UTC(2099, 0, 1, 12, 0, 5);
+    const core = new DatabaseSync(':memory:');
+    core.exec(readFileSync(new URL('../migrations/002_request_stats.sql', import.meta.url), 'utf8'));
+    const stats = createStats(core, () => now);
+    for (let i = 0; i < 95; i++) stats.record('site', 'api', i % 5 ? 200 : 304, 2);
+    stats.flush();
+    for (let i = 0; i < 5; i++) stats.record('site', 'api', 500, 400);
+    const sum = () => stats.since(now - 864e5).filter((r) => r.project === 'site').reduce(addTotals, emptyTotals());
+    assert.deepEqual([sum().n, sum().errors, sum().notModified], [100, 5, 19], 'saved and unsaved rows add up');
+    stats.flush();
+    assert.equal(sum().n, 100, 'flush neither loses nor doubles');
+    assert.ok(percentile(sum(), 0.5)! < 3 && percentile(sum(), 0.99)! > 250, 'percentiles follow the slow tail');
+    assert.equal(stats.lastHour().at(-1), 100);
+    now += 5 * 60000;
+    assert.equal(stats.lastHour().at(-1), 0);
+    assert.equal(stats.lastHour().at(-6), 100);
+    now += 3 * 3600000;
+    assert.equal(stats.lastHour().reduce((a, b) => a + b, 0), 0, 'old minutes are cleared');
+    // Days follow the reader's timezone: 12:00 UTC is still 1 January in New York, 2 January in Auckland.
+    assert.equal(summarize(stats, 'America/New_York', now).today.n, 100);
+    assert.equal(summarize(stats, 'America/New_York', now).hours[7].n, 100);
+    assert.equal(summarize(stats, 'Pacific/Auckland', now).today.n, 100);
+    assert.equal(summarize(stats, 'Bad/Zone', now).days.at(-1)!.n, 100, 'an unknown timezone falls back to UTC');
+    now += 3 * 864e5;
+    stats.record('site', 'api', 200, 1);
+    assert.deepEqual([4, 1].map((back) => summarize(stats, 'UTC', now).days.at(-back)!.n), [100, 1], 'finished days and today add up');
+    assert.equal(summarize(stats, 'UTC', now).month.n, 101);
+    // Old rows fold together and the all-time total survives.
+    now += 200 * 864e5;
+    stats.record('site', 'api', 200, 1);
+    stats.flush();
+    stats.record('site', 'api', 200, 1);
+    stats.flush();
+    assert.deepEqual(stats.allTime(), { n: 103, from: null });
+    assert.equal(summarize(stats, 'UTC', now).month.n, 2);
+    stats.forget('site');
+    assert.equal(stats.allTime().n, 0);
+    stats.stop();
+  }
+
+  // A linked entry outside the relation option list must survive a save.
+  {
+    const collection = { slug: 'c', name: 'C', fields: [{ name: 'author', label: 'Author', type: 'relation', collection: 'authors' }] };
+    const page = entryEditorPage({ user: { email: 'a@b.c' }, projects: [], project: { slug: 'site', name: 'Site' }, collection, entry: { id: 1, slug: 'x', status: 'draft', data: { author: 'old-one' }, updated_at: '2026-01-01 00:00:00' }, relationOptions: { author: [{ slug: 'new-one', label: 'New' }] } });
+    assert.match(page, /<option value="old-one" selected>/);
+  }
 
   console.log('smoke-content: all assertions passed');
 } finally {

@@ -5,7 +5,7 @@
 - [ ] Run the overdue ops checks: open boxes in local docs/private/ops-2026-10.md (admin page time, 5xx and 304 share, memory after 10 days).
 - [ ] Review F5Bot keywords: was due 2026-11-19, steps in local docs/private/promotion.md. Posting stays on hold until Amit reopens it.
 - [ ] Clearer draft result in MCP update_entry: on a live entry it only saves a draft. Say so in the result and name publish_entry.
-- [ ] Webhook when a scheduled entry goes live: fire `entry.live`, persist the last-fired mark, one POST per N minutes. Today `_version` polling covers it.
+- [ ] Ideas from the 2026-12-28 competitor check, not started: preview a draft on the site, author on revisions, image alt text, redirects for changed slugs.
 - [ ] Use `_version` in our site sync scripts: skip unchanged collections. thetechbasket, heyfriend and quotedtale do not call it yet.
 - [ ] Verify by hand: sharp upload, S3 on live R2, browser passkey, live Google login, `.mcp.json` in Claude Code.
 - [ ] Human entry URLs per collection: a chosen field gives `/blog-posts/my-post`. UUID stays canonical.

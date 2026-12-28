@@ -12,6 +12,11 @@ import {
   publishEntry,
   unpublishEntry,
   deleteEntry,
+  entryVersion,
+  listSaved,
+  listTrash,
+  publishEvent,
+  restoreEntry,
   hasUnpublishedChanges,
   validateEntryData,
   listPublished,
@@ -130,6 +135,24 @@ function rethrowImpact(err): never {
   throw new ToolError(`${err.message} Retry with force: true if this is intentional.`);
 }
 
+// Same flat shape as a published read plus status, entry_version and
+// has_unpublished_changes.
+function savedItem(entry) {
+  const out: Record<string, any> = { ...entry.data, slug: entry.slug, status: entryState(entry.status, entry.published_at), updated_at: isoUtc(entry.updated_at), entry_version: entryVersion(entry) };
+  if (entry.published_at) out.published_at = isoUtc(entry.published_at);
+  if (hasUnpublishedChanges(entry)) out.has_unpublished_changes = true;
+  return out;
+}
+
+function requireWrite(ctx, what: string) {
+  if (ctx?.scope !== 'write') throw new ToolScopeError(`${what} needs a write-scope key.`);
+}
+
+function announcePublish(ctx, collection, before, after) {
+  const event = publishEvent(before, after);
+  if (event) ctx?.onWebhook?.(event, collection.slug, after.slug);
+}
+
 const TOOLS = [
   {
     name: 'list_collections',
@@ -140,7 +163,7 @@ const TOOLS = [
   },
   {
     name: 'list_entries',
-    description: 'List published entries in a collection (same shape as the REST API). Items carry slug, updated_at and published_at for incremental sync; pass updated_since to fetch only entries changed after that timestamp.',
+    description: 'List published entries in a collection (same shape as the REST API). Items carry slug, updated_at and published_at for incremental sync; pass updated_since to fetch only entries changed after that timestamp. With a write key, status also lists drafts and scheduled entries (latest saved version).',
     scope: 'read',
     inputSchema: {
       type: 'object',
@@ -150,15 +173,22 @@ const TOOLS = [
         offset: { type: 'number', description: 'Pagination offset' },
         updated_since: str('Only entries updated after this UTC timestamp (ISO 8601 or "YYYY-MM-DD HH:MM:SS")'),
         filter: { type: 'object', description: 'Exact match by field, e.g. {"category": "news"}. Several fields must all match. A relation field matches by entry slug.' },
+        q: str('Only entries whose text or slug contains this, any case'),
+        status: { type: 'string', enum: ['published', 'draft', 'scheduled', 'all'], description: 'Default published. The others need a write key and return the latest saved version with its status.' },
         sort: str('Field name, or -field for descending, e.g. "-updated_at"'),
         include: str('Comma-separated relation fields to expand into the full entry'),
       },
       required: ['collection'],
     },
-    handler: (db, args, collection) => {
+    handler: (db, args, collection, ctx) => {
+      const status = args.status ?? 'published';
+      if (!['published', 'draft', 'scheduled', 'all'].includes(status)) throw new ToolError('status must be published, draft, scheduled or all.');
+      if (status !== 'published') requireWrite(ctx, 'Listing drafts and scheduled entries');
       try {
-        const query = listQuery(collection.fields, { filters: Object.entries(args.filter ?? {}), sort: args.sort ?? '' });
-        const items = listPublished(db, collection.id, { limit: args.limit ?? 50, offset: args.offset ?? 0, updatedSince: args.updated_since ?? '', query });
+        const query = listQuery(collection.fields, { filters: Object.entries(args.filter ?? {}), sort: args.sort ?? '', q: String(args.q ?? '').trim() });
+        const items = status !== 'published'
+          ? listSaved(db, collection.id, { status, limit: args.limit ?? 50, offset: args.offset ?? 0, updatedSince: args.updated_since ?? '', query, sorted: !!args.sort }).map(savedItem)
+          : listPublished(db, collection.id, { limit: args.limit ?? 50, offset: args.offset ?? 0, updatedSince: args.updated_since ?? '', query });
         return expandRelations(db, items, includeFields(collection.fields, args.include ?? ''));
       } catch (err) {
         if (err instanceof QueryError) throw new ToolError(err.message);
@@ -179,7 +209,7 @@ const TOOLS = [
   },
   {
     name: 'get_entry',
-    description: 'Get one published entry by slug. Pass draft: true to get the latest saved (draft) version instead, which also reports has_unpublished_changes: true when a published entry has edits not yet republished.',
+    description: 'Get one published entry by slug. Pass draft: true (write key) to get the latest saved (draft) version instead, with entry_version for update_entry if_version, which also reports has_unpublished_changes: true when a published entry has edits not yet republished.',
     scope: 'read',
     inputSchema: {
       type: 'object',
@@ -190,16 +220,12 @@ const TOOLS = [
       },
       required: ['collection', 'slug'],
     },
-    handler: (db, args, collection) => {
+    handler: (db, args, collection, ctx) => {
       if (args.draft) {
+        requireWrite(ctx, 'Reading drafts');
         const entry = getEntry(db, collection.id, args.slug);
         if (!entry) throw new ToolError('Entry not found.');
-        // Same flat shape as the published read, so draft: true is a drop-in;
-        // status and has_unpublished_changes are the only extra keys.
-        const out: Record<string, any> = { ...entry.data, slug: entry.slug, status: entryState(entry.status, entry.published_at), updated_at: isoUtc(entry.updated_at) };
-        if (entry.published_at) out.published_at = isoUtc(entry.published_at);
-        if (hasUnpublishedChanges(entry)) out.has_unpublished_changes = true;
-        return out;
+        return savedItem(entry);
       }
       const item = getPublished(db, collection.id, args.slug);
       if (!item) throw new ToolError('Entry not found or not published.');
@@ -228,7 +254,7 @@ const TOOLS = [
       let entry = existing ? updateEntry(db, existing, { data }) : createEntry(db, collection, { data, slug: args.slug });
       if (args.publish) {
         entry = publishEntry(db, entry.id);
-        ctx?.onWebhook?.('entry.publish', collection.slug, entry.slug);
+        announcePublish(ctx, collection, existing, entry);
       }
       const out: Record<string, any> = { slug: entry.slug, status: entry.status, data: entry.data, upserted: !!existing };
       if (hasUnpublishedChanges(entry)) out.has_unpublished_changes = true;
@@ -280,7 +306,7 @@ const TOOLS = [
             let entry = existing ? updateEntry(db, existing, { data, preserveTimestamps: pt }) : createEntry(db, collection, { data, slug: item.slug });
             if (item.publish ?? args.publish) {
               entry = publishEntry(db, entry.id, { preserveTimestamps: pt });
-              ctx?.onWebhook?.('entry.publish', collection.slug, entry.slug);
+              announcePublish(ctx, collection, existing, entry);
             }
             results.push({ slug: entry.slug, ok: true, status: entry.status, upserted: !!existing });
           } catch (err) {
@@ -311,6 +337,7 @@ const TOOLS = [
         collection: str('Collection slug'),
         slug: str('Entry slug'),
         data: { type: 'object', description: 'Field values to set, merged into existing data' },
+        if_version: str('entry_version from get_entry draft: true. The update fails when someone changed the entry since.'),
         publish: { type: 'boolean', description: 'Publish immediately after the update (default false)' },
         preserve_timestamps: { type: 'boolean', description: 'Keep existing updated_at (and published_at on republish) instead of bumping them. Useful for cosmetic edits that should not move sitemap lastmod. First-time publish still stamps published_at normally. Default false.' },
       },
@@ -319,6 +346,7 @@ const TOOLS = [
     handler: (db, args, collection, ctx) => {
       const entry = getEntry(db, collection.id, args.slug);
       if (!entry) throw new ToolError('Entry not found.');
+      if (args.if_version && args.if_version !== entryVersion(entry)) throw new ToolError('This entry changed since you read it. Nothing was saved. Read it again with get_entry draft: true, merge your change and retry.');
       const merged = { ...entry.data, ...normalizeJsonFields(collection, args.data) };
       const errors = validateEntryData(collection, merged, { db, excludeEntryId: entry.id });
       if (errors.length) throw new ToolError(errors.join(' '));
@@ -326,9 +354,9 @@ const TOOLS = [
       let updated = updateEntry(db, entry, { data: merged, preserveTimestamps: pt });
       if (args.publish) {
         updated = publishEntry(db, updated.id, { preserveTimestamps: pt });
-        ctx?.onWebhook?.('entry.publish', collection.slug, updated.slug);
+        announcePublish(ctx, collection, entry, updated);
       }
-      const out: Record<string, any> = { slug: updated.slug, status: updated.status, data: updated.data };
+      const out: Record<string, any> = { slug: updated.slug, status: updated.status, data: updated.data, entry_version: entryVersion(updated) };
       if (hasUnpublishedChanges(updated)) out.has_unpublished_changes = true;
       return out;
     },
@@ -347,7 +375,7 @@ const TOOLS = [
       if (!entry) throw new ToolError('Entry not found.');
       if (args.at && Number.isNaN(new Date(args.at).getTime())) throw new ToolError('Invalid at: use ISO 8601 UTC.');
       const published = publishEntry(db, entry.id, { at: args.at || '' });
-      ctx?.onWebhook?.('entry.publish', collection.slug, published.slug);
+      announcePublish(ctx, collection, entry, published);
       return { slug: published.slug, status: entryState(published.status, published.published_at), ...(args.at ? { publish_at: isoUtc(published.published_at) } : {}) };
     },
   },
@@ -369,8 +397,35 @@ const TOOLS = [
     },
   },
   {
+    name: 'list_trash',
+    description: 'List deleted entries of a collection, newest first. They are kept for 30 days.',
+    scope: 'write',
+    inputSchema: {
+      type: 'object',
+      properties: { collection: str('Collection slug'), limit: { type: 'number', description: 'Max entries (default 50, cap 100)' } },
+      required: ['collection'],
+    },
+    handler: (db, args, collection) => listTrash(db, collection, { limit: args.limit ?? 50 }).map((r) => ({ id: r.id, slug: r.slug, label: r.label, deleted_at: isoUtc(r.deleted_at) })),
+  },
+  {
+    name: 'restore_entry',
+    description: 'Bring back a deleted entry with its revisions, using the id from list_trash. A published entry is live again at once. Check slug and status in the result: a taken slug gets a new one, and an entry whose go-live time passed or that no longer fits the fields returns as a draft.',
+    scope: 'write',
+    inputSchema: {
+      type: 'object',
+      properties: { collection: str('Collection slug'), id: { type: 'number', description: 'id from list_trash' } },
+      required: ['collection', 'id'],
+    },
+    handler: (db, args, collection, ctx) => {
+      const entry = restoreEntry(db, collection, Number(args.id) || 0);
+      if (!entry) throw new ToolError('Not in the trash. See list_trash.');
+      if (entry.status === 'published') announcePublish(ctx, collection, null, entry);
+      return { slug: entry.slug, status: entryState(entry.status, entry.published_at) };
+    },
+  },
+  {
     name: 'delete_entry',
-    description: 'Delete an entry permanently (its revisions go with it). Unpublish first is not required.',
+    description: 'Move an entry to the trash. It leaves the API at once and can be brought back with restore_entry for 30 days.',
     scope: 'write',
     inputSchema: {
       type: 'object',
@@ -661,7 +716,7 @@ export async function callTool(db, name: string, args: any, scope: string, ctx: 
     collection = typeof slug === 'string' && slug ? getCollection(db, slug) : null;
     if (!collection) throw new ToolError(`Collection not found: ${slug ?? '(missing)'}`);
   }
-  return tool.handler(db, args ?? {}, collection, ctx);
+  return tool.handler(db, args ?? {}, collection, { ...ctx, scope });
 }
 
 // Tool registry catalog (no handlers) for transports that enumerate tools:

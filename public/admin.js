@@ -5,11 +5,17 @@
 // hangs off aria-current in the link's class list.
 {
   const links = [...document.querySelectorAll('[data-nav]')];
-  const here = location.pathname;
+  const here = location.pathname.replace(/\/import(\/.*)?$/, '/transfer'); // the import steps belong to that page
   const best = links
     .filter((a) => here === a.getAttribute('href') || here.startsWith(a.getAttribute('href') + '/'))
     .sort((a, b) => b.getAttribute('href').length - a.getAttribute('href').length)[0];
   if (best) best.setAttribute('aria-current', 'page');
+}
+
+// The server groups scheduled entries by day in this timezone.
+{
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (tz) document.cookie = `tz=${encodeURIComponent(tz)}; path=/; max-age=31536000; samesite=lax`;
 }
 
 // Theme toggle: explicit light/dark choice on <html>, persisted. The
@@ -26,44 +32,100 @@
   }
 }
 
-// Sidebar collapse: one toggle, both breakpoints. The head script applies the
-// state before paint (and forces the rail on phones). Desktop preference is
-// persisted; phone open/close is transient so pages open with the menu closed.
+// Switching project keeps the section you are in: Media stays Media.
+{
+  const section = location.pathname.match(/^\/admin\/projects\/[^/]+\/(media|api-keys|transfer)$/)?.[1];
+  if (section) for (const a of document.querySelectorAll('a[data-project]')) a.href = `/admin/projects/${a.dataset.project}/${section}`;
+}
+
+// Menu: one state for both sizes. The head script applies it before paint and
+// always starts phones closed. The wide-screen choice is remembered.
 {
   const root = document.documentElement;
   const wide = () => matchMedia('(min-width: 768px)').matches;
+  const opener = document.querySelector('[data-nav-open]');
   const set = (collapsed) => {
     root.classList.toggle('nav-collapsed', collapsed);
     if (wide()) {
       try {
         localStorage.nav = collapsed ? 'collapsed' : 'expanded';
       } catch (e) {}
+      return;
     }
+    opener?.setAttribute('aria-expanded', String(!collapsed));
+    if (collapsed) opener?.focus();
+    else [...document.querySelectorAll('#admin-nav [data-nav-toggle], #admin-nav a')].find((el) => el.offsetParent)?.focus();
   };
   for (const el of document.querySelectorAll('[data-nav-toggle]')) {
     el.addEventListener('click', () => set(!root.classList.contains('nav-collapsed')));
   }
-  const scrim = document.querySelector('[data-nav-scrim]');
-  if (scrim) scrim.addEventListener('click', () => set(true));
+  document.querySelector('[data-nav-scrim]')?.addEventListener('click', () => set(true));
+  // Escape closes an open popover first, then the phone menu.
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    const open = document.querySelector('details[data-popover][open]');
+    if (open) {
+      open.removeAttribute('open');
+      open.querySelector('summary').focus();
+    } else if (!wide() && opener && !root.classList.contains('nav-collapsed')) set(true);
+  });
 }
 
-// Entry editor: the status-card Save button stays disabled until any input
-// differs from its loaded value; reverting an edit disables it again. Compare
-// against a serialized snapshot so the check is exact, not just "was touched".
+// Moving scheduled entries: select all, and the button says how many will move.
 {
-  const form = document.getElementById('entry-form');
-  const save = document.querySelector('[data-entry-save]');
-  if (form && save) {
-    const snap = () => new URLSearchParams(new FormData(form)).toString();
-    const initial = snap();
+  const form = document.getElementById('move-form');
+  if (form) {
+    const all = form.querySelector('[data-select-all]');
+    const move = form.querySelector('[data-move-button]');
+    const boxes = [...form.elements].filter((el) => el.name === 'entry');
     const update = () => {
+      const n = boxes.filter((el) => el.checked).length;
+      move.disabled = !n;
+      move.textContent = n ? `Move ${n} ${n === 1 ? 'entry' : 'entries'}` : 'Move';
+      all.checked = n === boxes.length;
+      all.indeterminate = n > 0 && n < boxes.length;
+    };
+    all.addEventListener('change', () => {
+      for (const el of boxes) el.checked = all.checked;
+      update();
+    });
+    for (const el of boxes) el.addEventListener('change', update);
+    addEventListener('pageshow', update);
+  }
+}
+
+// Entry editor: Save stays disabled until an input differs from its loaded
+// value. Leaving with unsaved edits asks first, and Ctrl+S or Cmd+S saves.
+{
+  const form = document.querySelector('form[data-unsaved-guard]');
+  if (form) {
+    const save = document.querySelector('[data-entry-save]');
+    const snap = () => new URLSearchParams(new FormData(form)).toString();
+    // A page sent back with unsaved text (error, or changed by someone else) starts dirty.
+    const initial = form.dataset.unsavedGuard === 'unsaved' ? null : snap();
+    let saving = false;
+    const update = () => {
+      if (!save) return;
       const dirty = snap() !== initial;
       save.disabled = !dirty;
       if (dirty) save.removeAttribute('title');
       else save.title = 'No unsaved changes yet';
     };
-    form.addEventListener('input', update);
-    form.addEventListener('change', update);
+    update();
+    // On the document: the slug field belongs to the form but sits outside it.
+    document.addEventListener('input', update);
+    document.addEventListener('change', update);
+    form.addEventListener('submit', () => { saving = true; });
+    addEventListener('beforeunload', (event) => {
+      if (!saving && snap() !== initial) event.preventDefault();
+    });
+    // Back from the browser cache: the page is editable again.
+    addEventListener('pageshow', () => { saving = false; });
+    document.addEventListener('keydown', (event) => {
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return;
+      event.preventDefault();
+      if (snap() !== initial) form.requestSubmit();
+    });
   }
 }
 
@@ -73,8 +135,9 @@
 const CONFIRM_MESSAGES = {
   'delete-project': 'This permanently deletes the project database. Continue?',
   'delete-collection': 'This deletes the collection and every entry in it. Continue?',
-  'delete-entry': 'Delete this entry? Its revisions go with it.',
+  'delete-entry': 'Move this entry to the trash? You can restore it for 30 days.',
   'delete-media': 'Delete this file? Anything embedding it will break.',
+  'schema-delete': 'Collections that are not in this schema will be deleted with all their entries. This cannot be undone. Continue?',
   'delete-secret': 'Delete this secret? Anything reading it will break.',
   'cleanup-media': 'Delete the old copies from the previous storage? Entries already point at the current storage, so nothing breaks, but this cannot be undone.',
 };
@@ -83,6 +146,7 @@ document.addEventListener('submit', (event) => {
   const form = event.target;
   const kind = form.dataset.confirm;
   if (!kind) return;
+  if (form.dataset.confirmIf && !form.elements[form.dataset.confirmIf].checked) return;
   // A form may carry its own rendered message (e.g. field delete with usage
   // stats); otherwise fall back to the static keyed message.
   const message = form.dataset.confirmMessage || CONFIRM_MESSAGES[kind];
@@ -100,16 +164,6 @@ document.addEventListener('submit', (event) => {
     event.preventDefault();
   }
 });
-
-// Project switcher in the sidebar: navigate on change.
-const switcher = document.getElementById('project-switcher');
-if (switcher) {
-  switcher.addEventListener('change', () => {
-    const slug = switcher.value;
-    if (!slug) return;
-    window.location.href = `/admin/projects/${encodeURIComponent(slug)}/collections`;
-  });
-}
 
 // Copy-to-clipboard buttons (media markdown snippets).
 document.addEventListener('click', (event) => {
@@ -150,7 +204,9 @@ document.addEventListener('click', (event) => {
 function syncCounterOnly(form) {
   const typeSel = form.querySelector('select[name="type"]');
   const onlyEl = form.querySelector('[data-counter-only]');
-  if (!typeSel || !onlyEl) return;
+  if (!typeSel) return;
+  for (const el of form.querySelectorAll('[data-relation-only]')) el.hidden = typeSel.value !== 'relation';
+  if (!onlyEl) return;
   onlyEl.hidden = typeSel.value !== 'counter' && typeSel.value !== 'countermap';
 }
 document.querySelectorAll('form').forEach(syncCounterOnly);
@@ -388,6 +444,11 @@ function loadMarked(src) {
   return markedPromise;
 }
 document.querySelectorAll('[data-markdown-field]').forEach((wrap) => {
+  const words = wrap.querySelector('[data-word-count]');
+  const text = wrap.querySelector('textarea');
+  const countWords = () => { const n = (text.value.match(/\S+/g) || []).length; words.textContent = n === 1 ? '1 word' : `${n.toLocaleString('en')} words`; };
+  countWords();
+  text.addEventListener('input', countWords);
   const toggle = wrap.querySelector('[data-preview-toggle]');
   const textarea = wrap.querySelector('textarea');
   const preview = wrap.querySelector('[data-preview]');
@@ -421,9 +482,16 @@ document.querySelectorAll('[data-markdown-field]').forEach((wrap) => {
     const d = new Date(t.dataset.utc);
     if (Number.isNaN(d.getTime())) continue;
     t.title = t.dataset.utc + ' (UTC)';
-    t.textContent = d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    t.textContent = t.dataset.format === 'time'
+      ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+      : d.toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
   }
   for (const input of document.querySelectorAll('input[data-local-to-utc]')) {
+    // A scheduled entry starts from its current time, shown in local time.
+    if (input.dataset.value) {
+      const d = new Date(input.dataset.value);
+      input.value = new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    }
     input.form?.addEventListener('submit', () => {
       const d = new Date(input.value);
       if (input.value && !Number.isNaN(d.getTime())) input.value = d.toISOString().slice(0, 16);
@@ -481,7 +549,7 @@ document.querySelectorAll('[data-markdown-field]').forEach((wrap) => {
     };
     const badge = (path, op) => {
       const a = access(path, op);
-      const b = el('span', `px-1.5 py-0.5 text-xs font-medium shrink-0 ${a.tone}`, a.label);
+      const b = el('span', `px-1.5 py-0.5 text-xs font-medium shrink-0 whitespace-nowrap ${a.tone}`, a.label);
       if (op['x-auth-note']) b.title = op['x-auth-note'];
       return b;
     };
@@ -519,7 +587,7 @@ document.querySelectorAll('[data-markdown-field]').forEach((wrap) => {
         for (const p of params) {
           const wrap = el('label', 'flex flex-col gap-1 text-xs');
           const label = el('span', 'font-medium text-muted-foreground');
-          label.append(`${p.name} `, el('span', p.required ? 'font-semibold text-foreground' : '', `${p.in}, ${p.required ? 'required' : 'optional'}${p.schema?.type ? `, ${p.schema.type}` : ''}${p.schema?.default !== undefined ? `, default ${p.schema.default}` : ''}`));
+          label.append(el('span', 'text-foreground', p.name), '  ', el('span', 'font-normal', `${p.in}, ${p.required ? 'required' : 'optional'}${p.schema?.type ? `, ${p.schema.type}` : ''}${p.schema?.default !== undefined ? `, default ${p.schema.default}` : ''}`));
           wrap.append(label);
           const input = el('input', INPUT);
           input.placeholder = p.schema?.default !== undefined ? String(p.schema.default) : p.schema?.enum ? p.schema.enum.join(' | ') : '';
@@ -611,10 +679,21 @@ document.querySelectorAll('[data-markdown-field]').forEach((wrap) => {
         }
         const panel = el('div', 'flex flex-col gap-3');
         const rows = [];
+        // The runner opens right under the picked row; picking it again closes it.
+        const runnerRow = el('tr', 'border-b border-border');
+        const runnerCell = el('td', 'p-4 border-l-2 border-l-primary');
+        runnerCell.colSpan = 4;
+        const runnerBox = el('div', 'flex flex-col gap-3');
+        runnerBox.append(keyRow, panel);
+        runnerCell.append(runnerBox);
+        runnerRow.append(runnerCell);
         const select = (row, path, method, op) => {
+          const open = row.getAttribute('aria-current');
           for (const r of rows) r.removeAttribute('aria-current');
+          if (open) return runnerRow.remove();
           row.setAttribute('aria-current', 'true');
           runner(panel, path, method, op, root.dataset.collection || '');
+          row.after(runnerRow);
         };
         const table = el('table', 'w-full border-collapse');
         const hr = el('tr', 'border-b border-border bg-muted');
@@ -635,12 +714,15 @@ document.querySelectorAll('[data-markdown-field]').forEach((wrap) => {
           for (const [path, method, op] of ops) {
             const tr = el('tr', 'border-b border-border cursor-pointer hover:bg-accent aria-[current=true]:bg-accent');
             tr.tabIndex = 0;
-            const c1 = el('td', `p-2 text-xs font-semibold ${METHOD[method] || ''}`, method);
-            const c2 = el('td', 'p-2 text-xs');
-            c2.append(el('code', 'break-all', path));
-            const c3 = el('td', 'p-2');
+            const c1 = el('td', `px-3 py-2 text-xs font-semibold ${METHOD[method] || ''}`, method);
+            const c2 = el('td', 'px-3 py-2 text-xs');
+            // Break long paths after a slash, not inside a word.
+            const code = el('code', '');
+            for (const part of path.split(/(?<=\/)/)) code.append(part, document.createElement('wbr'));
+            c2.append(code);
+            const c3 = el('td', 'px-3 py-2');
             c3.append(badge(path, op));
-            tr.append(c1, c2, c3, el('td', 'p-2 text-xs text-muted-foreground hidden md:table-cell', op.summary || ''));
+            tr.append(c1, c2, c3, el('td', 'px-3 py-2 text-xs text-muted-foreground hidden md:table-cell', op.summary || ''));
             tr.addEventListener('click', () => select(tr, path, method, op));
             tr.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(tr, path, method, op); } });
             rows.push(tr);
@@ -650,13 +732,38 @@ document.querySelectorAll('[data-markdown-field]').forEach((wrap) => {
         table.append(thead, tbody);
         const tableWrap = el('div', 'border border-border bg-card shadow-xs overflow-x-auto');
         tableWrap.append(table);
-        const runnerCard = el('div', 'border border-border border-t-2 border-t-primary bg-card text-card-foreground shadow-xs p-4 flex flex-col gap-3');
-        runnerCard.append(el('h2', 'text-sm font-semibold m-0', 'Request runner'), keyRow, panel);
-        root.append(tableWrap, runnerCard);
-        if (rows[0]) rows[0].click();
+        root.append(tableWrap);
       })
       .catch((e) => {
         root.textContent = `Could not load the API spec: ${e.message}`;
       });
   }
+}
+
+document.addEventListener('change', (event) => {
+  if (event.target.matches('[data-autosubmit]')) event.target.form.submit();
+});
+
+// Home page numbers stay current while the tab is visible.
+if (document.querySelector('[data-live]')) {
+  setInterval(async () => {
+    if (document.hidden) return;
+    try {
+      const res = await fetch(location.href);
+      if (!res.ok || res.redirected) return;
+      const next = new DOMParser().parseFromString(await res.text(), 'text/html');
+      for (const el of document.querySelectorAll('[data-live]')) {
+        const fresh = next.querySelector(`[data-live="${CSS.escape(el.dataset.live)}"]`);
+        if (fresh && !el.contains(document.activeElement)) el.innerHTML = fresh.innerHTML;
+      }
+    } catch (e) {}
+  }, 30000);
+}
+
+// An image that does not load leaves no empty box; a new address shows it again.
+for (const img of document.querySelectorAll('[data-image-preview]')) {
+  const hide = () => { img.hidden = true; };
+  img.addEventListener('error', hide);
+  img.addEventListener('load', () => { img.hidden = false; });
+  if (img.getAttribute('src') && img.complete && !img.naturalWidth) hide();
 }

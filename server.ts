@@ -40,6 +40,8 @@ import { exportSchema, exportCollection, exportProject, applySchema, restoreProj
 import { localBackend, s3Backend } from './lib/storage.ts';
 import { listMedia, getMedia, createMedia, deleteMedia, findServableMedia, registerMedia, syncMedia, mediaUsage, mediaKeyFor, mediaPrefixFrom, adoptableKey, guessMime, hasSharp } from './lib/media.ts';
 import { signValue, verifySignedValue } from './lib/crypto.ts';
+import { fetchLogo } from './lib/logo.ts';
+import { createStats, summarize } from './lib/stats.ts';
 import { Router, readBody, readFormBody, parseCookies, setCookie, clearCookie } from './lib/router.ts';
 import { handleMcp, callTool, UnknownToolError, ToolScopeError, rateLimitOk, retryAfterSeconds, rateLimitHeaders, ToolError, DEFAULT_RATE_LIMIT, MCP_BODY_LIMIT } from './lib/mcp.ts';
 import { createCounters } from './lib/counters.ts';
@@ -67,6 +69,12 @@ import {
   deleteCollection,
   listEntries,
   countEntries,
+  entryCounts,
+  scheduledTimes,
+  shiftScheduled,
+  datedEntries,
+  hasUnpublishedChanges,
+  patternRows,
   entryLabel,
   getEntry,
   createEntry,
@@ -76,6 +84,14 @@ import {
   publishEntry,
   unpublishEntry,
   deleteEntry,
+  entryVersion,
+  listTrash,
+  isoUtc,
+  nextGoLive,
+  publishEvent,
+  restoreEntry,
+  takeLive,
+  trashCount,
   listRevisions,
   revertToRevision,
   createApiKey,
@@ -106,6 +122,10 @@ import { ADMIN_CSP,
   globalSettingsPage,
   collectionsPage,
   collectionPage,
+  collectionFieldsPage,
+  trashPage,
+  dayKeyer,
+  dayOf,
   entryEditorPage,
   apiKeysPage,
   mediaPage,
@@ -119,6 +139,38 @@ import { ADMIN_CSP,
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SESSION_COOKIE = 'yn_session';
 
+// Every collection with its counts and schedule, plus the next entries to go
+// live across the project.
+function contentOverview(db) {
+  const counts = entryCounts(db);
+  const collections = listCollections(db).map((c) => {
+    const n = counts.get(c.id) ?? { draft: 0, published: 0, scheduled: 0, total: 0 };
+    return { ...c, counts: n, scheduled: n.scheduled ? scheduledTimes(db, c.id) : [] };
+  });
+  const upcoming = collections
+    .filter((c) => c.scheduled.length)
+    .flatMap((c) => listEntries(db, c.id, { status: 'scheduled', limit: 5 }).map((e) => ({ slug: e.slug, label: entryLabel(e, c), published_at: e.published_at, collection: { slug: c.slug, name: c.name } })))
+    .sort((a, b) => (a.published_at < b.published_at ? -1 : 1))
+    .slice(0, 5);
+  return { collections, upcoming };
+}
+
+// Home page: request numbers, plus what each project holds and publishes next.
+export function homeOverview({ coreDb, projectDbs, stats }, tz) {
+  const requests = summarize(stats, tz);
+  const projects = listProjects(coreDb).map((p) => {
+    const { collections, upcoming } = contentOverview(projectDbs.get(p.slug));
+    const sum = (state) => collections.reduce((n, c) => n + c.counts[state], 0);
+    return { ...p, collections: collections.length, published: sum('published'), scheduled: sum('scheduled'), drafts: sum('draft'), upcoming, times: collections.flatMap((c) => c.scheduled), requests: requests.projects.get(p.slug) ?? null };
+  });
+  const day = "FROM slow_queries WHERE created_at >= datetime('now', '-1 day')";
+  return {
+    requests,
+    projects,
+    server: { uptime: process.uptime(), memory: process.memoryUsage.rss(), slow: coreDb.prepare(`SELECT COUNT(*) AS n, MAX(duration_ms) AS max ${day}`).get() },
+  };
+}
+
 export function createApp(configOverrides: { baseDir?: string; [key: string]: any } = {}) {
   const config = { ...loadConfig(configOverrides.baseDir ?? __dirname), ...configOverrides };
   if (!config.masterKey || config.masterKey.length < 32) {
@@ -131,6 +183,7 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
   }
   const migrationsDir = path.join(__dirname, 'migrations');
   const coreDb = openCoreDb(config.dataDir, migrationsDir);
+  const stats = createStats(coreDb);
   const counters = createCounters();
   const projectDbs = new ProjectDbManager(config.dataDir, {
     beforeClose: (slug) => { counters.flush(slug); counters.forget(slug); },
@@ -566,10 +619,16 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
     redirect(req, res, '/account');
   }));
 
+  function homePage(req, user, notice?: any) {
+    const tz = parseCookies(req).tz || 'UTC';
+    const overview = homeOverview({ coreDb, projectDbs, stats }, tz);
+    return projectListPage({ user, projects: overview.projects, overview, tz, notice });
+  }
+
   router.get(
     '/admin/projects',
     requireAdmin((req, res, params, user) => {
-      html(req, res, 200, projectListPage({ user, projects: listProjects(coreDb) }));
+      html(req, res, 200, homePage(req, user));
     }),
   );
 
@@ -583,11 +642,7 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
           req,
           res,
           400,
-          projectListPage({
-            user,
-            projects: listProjects(coreDb),
-            notice: { type: 'error', message: 'Enter a project name.' },
-          }),
+          homePage(req, user, { type: 'error', message: 'Enter a project name.' }),
         );
       }
       const slug = uniqueSlug(slugify(name), (s) => !!getProjectBySlug(coreDb, s));
@@ -600,6 +655,7 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
   );
 
   function renderProjectDetail(req: any, res: any, project: any, user: any, extra: any = {}, status = 200) {
+    addNav(project, projectDbs.get(project.slug));
     const settingKeys = listSettingKeys(coreDb, { scope: 'project', projectId: project.id })
       .filter((s: any) => !['webhook_url', 'webhook_secret'].includes(s.key));
     const globalSettingKeys = plainSettingKeys();
@@ -623,6 +679,7 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
         mediaFileCount: localMediaFiles(project.slug).files.length,
         webhookUrl: currentWebhookUrl,
         hasWebhookSecret: !!currentWebhookSecret,
+        logoSource: coreDb.prepare('SELECT source FROM project_logos WHERE project_id = ?').get(project.id)?.source ?? '',
         ...extra,
       }),
     );
@@ -662,6 +719,28 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
 
     redirect(req, res, `/admin/projects/${project.slug}`);
   }
+
+  // Tells the webhook when a scheduled entry goes live. Only projects with a
+  // webhook are looked at, and an idle database is opened only when due.
+  const goLive = new Map<string, { gen: any; next: number }>();
+  function goLiveTick() {
+    for (const project of listProjects(coreDb)) {
+      try {
+        if (!getSettingValue(coreDb, config.masterKey, { scope: 'project', projectId: project.id, key: 'webhook_url' })) { goLive.delete(project.slug); continue; }
+        const known = goLive.get(project.slug);
+        const open = projectDbs.handles.get(project.slug);
+        if (known && known.next > Date.now() && (!open || open.db.gen === known.gen)) continue;
+        const db = projectDbs.get(project.slug);
+        // Older than a day: the webhook was added later, or the server was off too long to matter.
+        for (const e of takeLive(db)) if (Date.parse(isoUtc(e.published_at)) > Date.now() - 864e5) triggerWebhook(project, e.collection, e.slug, 'entry.publish');
+        goLive.set(project.slug, { gen: db.gen, next: nextGoLive(db) });
+      } catch (err: any) {
+        console.error(`go-live check failed for ${project.slug}: ${err.message}`);
+      }
+    }
+  }
+  const goLiveTimer = setInterval(goLiveTick, 30_000);
+  goLiveTimer.unref();
 
   function triggerWebhook(project: any, collectionSlug: string, entrySlug: string, event: WebhookEvent) {
     try {
@@ -712,14 +791,38 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
     }),
   );
 
+  router.get(
+    '/admin/projects/:slug/logo',
+    requireAdmin((req, res, params) => {
+      const row = coreDb.prepare('SELECT mime, body FROM project_logos JOIN projects ON projects.id = project_id WHERE slug = ?').get(params.slug);
+      if (!row) return html(req, res, 404, errorPage({ status: 404, message: 'Not found.' }));
+      // Someone else's file: never let it run script or be read as a page.
+      send(req, res, 200, Buffer.from(row.body), { 'Content-Type': row.mime, 'Cache-Control': 'private, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox" });
+    }),
+  );
+
   router.post(
     '/admin/projects/:slug/rename',
-    requireAdmin(async (req, res, params) => {
+    requireAdmin(async (req, res, params, user) => {
       const project = getProjectBySlug(coreDb, params.slug);
       if (!project) return html(req, res, 404, errorPage({ status: 404, message: 'Project not found.' }));
       const form = await readFormBody(req);
       const name = (form.name || '').trim();
-      if (name) renameProject(coreDb, project.slug, name, form.icon !== undefined ? form.icon.trim() : null);
+      const logo = form.logo === undefined ? null : String(form.logo).trim();
+      const saved = coreDb.prepare('SELECT source FROM project_logos WHERE project_id = ?').get(project.id)?.source ?? '';
+      let icon = logo;
+      if (logo && logo === saved) icon = null; // unchanged
+      else if (/^https?:\/\//i.test(logo ?? '')) {
+        try {
+          const { mime, body } = await fetchLogo(logo!);
+          coreDb.prepare('INSERT OR REPLACE INTO project_logos (project_id, source, mime, body) VALUES (?, ?, ?, ?)').run(project.id, logo, mime, body);
+          icon = `/admin/projects/${project.slug}/logo?v=${createHash('sha256').update(body).digest('hex').slice(0, 8)}`;
+        } catch (err: any) {
+          const reason = err.name === 'TimeoutError' || err.message === 'fetch failed' ? 'The site did not answer.' : err.message;
+          return renderProjectDetail(req, res, project, user, { logoSource: logo, notice: { type: 'error', message: `Logo not saved. ${reason}` } }, 400);
+        }
+      } else if (logo !== null) coreDb.prepare('DELETE FROM project_logos WHERE project_id = ?').run(project.id);
+      if (name) renameProject(coreDb, project.slug, name, icon);
       redirect(req, res, `/admin/projects/${project.slug}`);
     }),
   );
@@ -849,6 +952,7 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
       counters.forget(project.slug);
       projectDbs.destroy(project.slug);
       deleteProjectRow(coreDb, project.slug);
+      stats.forget(project.slug);
       redirect(req, res, '/admin/projects');
     }),
   );
@@ -953,13 +1057,23 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
 
   // ---- Content (collections, entries, revisions) -------------------------
 
+  // Menu collection list. A getter, so only rendered pages pay for it.
+  function addNav(project, db) {
+    Object.defineProperty(project, 'nav', { get: () => {
+      const counts = entryCounts(db);
+      return listCollections(db).map((c) => ({ slug: c.slug, name: c.name, total: counts.get(c.id)?.total ?? 0 }));
+    } });
+  }
+
   // Wraps requireAdmin and resolves the project + its DB from :slug.
   function withProject(handler) {
     return requireAdmin((req, res, params, user) => {
       const project = getProjectBySlug(coreDb, params.slug);
       if (!project) return html(req, res, 404, errorPage({ status: 404, message: 'Project not found.' }));
       const db = projectDbs.get(project.slug);
-      const ctx = { user, projects: listProjects(coreDb), project };
+      addNav(project, db);
+      // Browser timezone (set by admin.js), so calendar days match the reader's.
+      const ctx = { user, projects: listProjects(coreDb), project, tz: parseCookies(req).tz || 'UTC' };
       return handler(req, res, params, ctx, db);
     });
   }
@@ -985,21 +1099,15 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
     return data;
   }
 
-  function projectStats(db) {
-    const entries = db.prepare("SELECT COUNT(*) AS total, SUM(status = 'published') AS published FROM entries").get();
-    const keys = db.prepare('SELECT COUNT(*) AS total FROM api_keys').get();
-    return { entries: entries.total || 0, published: entries.published || 0, apiKeys: keys.total || 0 };
-  }
-
   router.get('/admin/projects/:slug/collections', withProject((req, res, params, ctx, db) => {
-    html(req, res, 200, collectionsPage({ ...ctx, collections: listCollections(db), stats: projectStats(db) }));
+    html(req, res, 200, collectionsPage({ ...ctx, ...contentOverview(db) }));
   }));
 
   router.post('/admin/projects/:slug/collections', withProject(async (req, res, params, ctx, db) => {
     const form = await readFormBody(req);
     const name = (form.name || '').trim();
     if (!name) {
-      return html(req, res, 400, collectionsPage({ ...ctx, collections: listCollections(db), stats: projectStats(db), notice: { type: 'error', message: 'Enter a collection name.' } }));
+      return html(req, res, 400, collectionsPage({ ...ctx, ...contentOverview(db), notice: { type: 'error', message: 'Enter a collection name.' } }));
     }
     const collection = createCollection(db, name);
     redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${collection.slug}`);
@@ -1528,21 +1636,99 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
     });
   }
 
-  router.get('/admin/projects/:slug/collections/:cslug', withCollection((req, res, params, ctx, db) => {
-    const url = new URL(req.url, 'http://localhost');
-    const page = Math.max(1, Number.parseInt(url.searchParams.get('page') ?? '1', 10) || 1);
-    const q = (url.searchParams.get('q') || '').trim();
-    const status = url.searchParams.get('status') || '';
+  // Form value -> UTC date string, '' for empty (now), null when invalid.
+  // admin.js has already converted the typed local time to UTC.
+  function parsePublishAt(value): string | null {
+    const at = String(value || '').trim().replace(/^(\d{4}-\d\d-\d\dT\d\d:\d\d)$/, '$1:00Z');
+    if (at && (!/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d)?(\.\d+)?Z?$/.test(at) || Number.isNaN(new Date(at).getTime()))) return null;
+    return at;
+  }
+
+  function listView(ctx, db, { q = '', status = '', day = '', month = '', patterns = false, by = '', page = 1, notice = undefined }: any) {
     const limit = 50;
+    const counts = entryCounts(db).get(ctx.collection.id) ?? { draft: 0, published: 0, scheduled: 0, total: 0 };
+    const scheduled = counts.scheduled ? scheduledTimes(db, ctx.collection.id) : [];
+    const view = { ...ctx, counts, scheduled, notice };
+    // One calendar day: the go-live times that fall on it in the reader's
+    // timezone, plus the drafts that could be scheduled there.
+    if (day) {
+      const key = dayKeyer(ctx.tz);
+      const times = scheduled.filter((ts) => key(ts) === day);
+      const entries = times.length ? listEntries(db, ctx.collection.id, { limit: 200, status: 'scheduled', between: [times[0], times.at(-1)], edited: true }) : [];
+      if (day < key(new Date())) {
+        const near = [-1, 2].map((n) => new Date(Date.parse(day) + n * 864e5).toISOString().slice(0, 10));
+        const live = datedEntries(db, ctx.collection, near[0], near[1]).filter((e) => dayOf(e.day, key) === day).slice(0, 200).map((e) => getEntry(db, ctx.collection.id, e.slug));
+        return collectionPage({ ...view, entries: live.map((e) => ({ ...e, edited: hasUnpublishedChanges(e) })), day });
+      }
+      const drafts = listEntries(db, ctx.collection.id, { limit: 100, status: 'draft' });
+      return collectionPage({ ...view, entries, drafts, status: 'scheduled', day });
+    }
+    if (patterns) return collectionPage({ ...view, entries: [], patterns: { ...patternRows(db, ctx.collection), by } });
+    if (month) {
+      const [from, to] = [Date.parse(`${month}-01`) - 864e5, Date.parse(`${month}-01`) + 33 * 864e5].map((ms) => new Date(ms).toISOString().slice(0, 10));
+      const entries = datedEntries(db, ctx.collection, from, to);
+      return collectionPage({ ...view, entries, month });
+    }
     const filter = { q, status };
-    const total = countEntries(db, ctx.collection.id, filter);
-    const entries = listEntries(db, ctx.collection.id, { limit, offset: (page - 1) * limit, ...filter });
-    const usage = fieldUsage(db, ctx.collection.id, ctx.collection.fields.map((f) => f.name));
-    html(req, res, 200, collectionPage({ ...ctx, entries, page, totalPages: Math.max(1, Math.ceil(total / limit)), q, status, fieldTypes: FIELD_TYPES, collections: listCollections(db), fieldUsage: usage }));
+    const trashed = trashCount(db, ctx.collection.id);
+    const total = q ? countEntries(db, ctx.collection.id, filter) : counts[status || 'total'];
+    const entries = listEntries(db, ctx.collection.id, { limit, offset: (page - 1) * limit, ...filter, edited: true });
+    return collectionPage({ ...view, entries, trashed, page, totalPages: Math.max(1, Math.ceil(total / limit)), q, status });
+  }
+
+  router.get('/admin/projects/:slug/collections/:cslug', withCollection((req, res, params, ctx, db) => {
+    const query = new URL(req.url, 'http://localhost').searchParams;
+    if (query.get('view') === 'fields') return html(req, res, 200, fieldsView(ctx, db));
+    if (query.get('view') === 'trash') return html(req, res, 200, trashPage({ ...ctx, items: listTrash(db, ctx.collection) }));
+    const status = query.get('status') || '';
+    const month = query.get('month') || '';
+    html(req, res, 200, listView(ctx, db, {
+      month: query.get('view') !== 'calendar' ? '' : /^20\d\d-(0[1-9]|1[0-2])$/.test(month) ? month : dayKeyer(ctx.tz)(new Date()).slice(0, 7),
+      page: Math.max(1, Number.parseInt(query.get('page') ?? '1', 10) || 1),
+      patterns: query.get('view') === 'patterns',
+      by: query.get('by') || '',
+      q: (query.get('q') || '').trim(),
+      status: ['draft', 'published', 'scheduled'].includes(status) ? status : '',
+      day: /^\d{4}-\d\d-\d\d$/.test(query.get('day') || '') && !Number.isNaN(Date.parse(query.get('day')!)) ? query.get('day') : '',
+    }));
   }));
 
+  // Two segments, so an entry named "schedule" keeps its own URL.
+  router.post('/admin/projects/:slug/collections/:cslug/schedule/add', withCollection(async (req, res, params, ctx, db) => {
+    const form = await readFormBody(req);
+    const entry = getEntry(db, ctx.collection.id, String(form.entry || ''));
+    const at = parsePublishAt(form.publish_at);
+    const problem = !entry || entry.status !== 'draft' ? 'Choose a draft.' : !at || new Date(at).getTime() <= Date.now() ? 'Choose a time in the future.' : '';
+    if (problem) return html(req, res, 400, listView(ctx, db, { status: 'scheduled', notice: { type: 'error', message: problem } }));
+    publishEntry(db, entry.id, { at });
+    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}?day=${dayKeyer(ctx.tz)(new Date(at))}`);
+  }));
+
+  router.post('/admin/projects/:slug/collections/:cslug/schedule/move', withCollection(async (req, res, params, ctx, db) => {
+    const form = await readFormBody(req);
+    const slugs = [form.entry ?? []].flat().map(String);
+    const days = Number.parseInt(form.days, 10) * (form.direction === 'earlier' ? -1 : 1);
+    let notice;
+    try {
+      if (!slugs.length) throw new Error('Tick the entries to move first.');
+      if (!days || Math.abs(days) > 365) throw new Error('Enter 1 to 365 days.');
+      const moved = shiftScheduled(db, ctx.collection.id, slugs, days);
+      notice = { type: 'success', message: `Moved ${moved} ${moved === 1 ? 'entry' : 'entries'} ${Math.abs(days)} ${Math.abs(days) === 1 ? 'day' : 'days'} ${days < 0 ? 'earlier' : 'later'}.` };
+    } catch (err) {
+      notice = { type: 'error', message: err.message };
+    }
+    html(req, res, notice.type === 'error' ? 400 : 200, listView(ctx, db, { status: 'scheduled', notice }));
+  }));
+
+  // Fields, revisions and delete. Kept off the entry list: fieldUsage reads
+  // every entry body, about 150 ms on 4,000 articles.
+  function fieldsView(ctx, db, notice = undefined) {
+    const collection = getCollection(db, ctx.collection.slug);
+    return collectionFieldsPage({ ...ctx, collection, fieldTypes: FIELD_TYPES, collections: listCollections(db), fieldUsage: fieldUsage(db, collection.id, collection.fields.map((f) => f.name)), notice });
+  }
+
   // Impact-check failures (field add/update would break existing entry
-  // data) re-render the collection page with the reasons instead of
+  // data) re-render the fields page with the reasons instead of
   // redirecting; force: true (a checkbox in the field form) bypasses it.
   function withFieldGuard(handler) {
     return async (req, res, params, ctx, db) => {
@@ -1550,16 +1736,7 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
         await handler(req, res, params, ctx, db);
       } catch (err) {
         if (!(err instanceof SchemaImpactError)) throw err;
-        const usage = fieldUsage(db, ctx.collection.id, ctx.collection.fields.map((f) => f.name));
-        html(req, res, 400, collectionPage({
-          ...ctx,
-          collection: getCollection(db, ctx.collection.slug),
-          entries: listEntries(db, ctx.collection.id),
-          fieldTypes: FIELD_TYPES,
-          collections: listCollections(db),
-          fieldUsage: usage,
-          notice: { type: 'error', message: `${err.message} Tick "Apply anyway" and resubmit if this is intentional.` },
-        }));
+        html(req, res, 400, fieldsView(ctx, db, { type: 'error', message: `${err.message} To do it anyway, tick "Save even if existing entries break this rule" and try again.` }));
       }
     };
   }
@@ -1569,7 +1746,7 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
     const label = (form.label || '').trim();
     const type = FIELD_TYPES.includes(form.type) ? form.type : 'text';
     if (label) addCollectionField(db, ctx.collection.slug, { label, type, name: form.name || '', required: form.required === '1', unique: form.unique === '1', access: form.access || '', force: form.force === '1' });
-    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}`);
+    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}?view=fields`);
   })));
 
   router.post('/admin/projects/:slug/collections/:cslug/fields/update', withCollection(withFieldGuard(async (req, res, params, ctx, db) => {
@@ -1578,39 +1755,39 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
       // Checkboxes send nothing when unchecked, so these map explicitly.
       updateCollectionField(db, ctx.collection.slug, form.field, { ...form, required: form.required === '1', unique: form.unique === '1', multiple: form.multiple === '1', force: form.force === '1' });
     }
-    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}`);
+    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}?view=fields`);
   })));
 
   router.post('/admin/projects/:slug/collections/:cslug/fields/reorder', withCollection(async (req, res, params, ctx, db) => {
     const form = await readFormBody(req);
     const order = (form.order || '').split(',').filter(Boolean);
     if (order.length) reorderCollectionFields(db, ctx.collection.slug, order);
-    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}`);
+    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}?view=fields`);
   }));
 
   router.post('/admin/projects/:slug/collections/:cslug/fields/remove', withCollection(async (req, res, params, ctx, db) => {
     const form = await readFormBody(req);
     if (form.field) removeCollectionField(db, ctx.collection.slug, form.field);
-    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}`);
+    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}?view=fields`);
   }));
 
   router.post('/admin/projects/:slug/collections/:cslug/fields/restore', withCollection(withFieldGuard(async (req, res, params, ctx, db) => {
     const form = await readFormBody(req);
     if (form.field) restoreCollectionField(db, ctx.collection.slug, form.field, form.force === '1');
-    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}`);
+    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}?view=fields`);
   })));
 
   router.post('/admin/projects/:slug/collections/:cslug/revisions', withCollection(async (req, res, params, ctx, db) => {
     const form = await readFormBody(req);
     const keep = form.revisions_keep === '' ? null : Math.max(0, Number.parseInt(form.revisions_keep, 10) || 0);
     setCollectionRevisions(db, ctx.collection.slug, keep);
-    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}`);
+    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}?view=fields`);
   }));
 
   router.post('/admin/projects/:slug/collections/:cslug/delete', withCollection(async (req, res, params, ctx, db) => {
     const form = await readFormBody(req);
     if (form.confirm !== ctx.collection.slug) {
-      return html(req, res, 400, collectionPage({ ...ctx, entries: listEntries(db, ctx.collection.id), fieldTypes: FIELD_TYPES, notice: { type: 'error', message: 'Type the collection slug exactly to confirm deletion.' } }));
+      return html(req, res, 400, fieldsView(ctx, db, { type: 'error', message: 'Type the collection slug exactly to confirm deletion.' }));
     }
     deleteCollection(db, ctx.collection.slug);
     redirect(req, res, `/admin/projects/${ctx.project.slug}/collections`);
@@ -1740,11 +1917,19 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
   router.post('/admin/projects/:slug/collections/:cslug/:eslug', withEntry(async (req, res, params, ctx, db) => {
     const form = await readFormBody(req);
     const data = collectFieldValues(ctx.collection, form);
+    // Read again: the entry may have changed while the form body came in.
+    const current = getEntry(db, ctx.collection.id, ctx.entry.slug);
+    if (!current) return html(req, res, 404, errorPage({ status: 404, message: 'Entry not found.' }));
+    // Compared before saving, so text saved by someone else meanwhile is not
+    // lost. The page comes back with the new version: a second save goes through.
+    if (form.entry_version && form.entry_version !== entryVersion(current)) {
+      return html(req, res, 409, entryEditorPage({ ...ctx, entry: { ...current, data }, version: entryVersion(current), unsaved: true, revisions: listRevisions(db, current.id), ...editorMedia(ctx, db), notice: { type: 'error', message: 'Someone else changed this entry after you opened it. Your text is below, not saved yet. Save again to replace their version.' } }));
+    }
     const errors = validateEntryData(ctx.collection, data, { db, excludeEntryId: ctx.entry.id });
     if (errors.length) {
-      return html(req, res, 400, entryEditorPage({ ...ctx, entry: { ...ctx.entry, data }, revisions: listRevisions(db, ctx.entry.id), ...editorMedia(ctx, db), notice: { type: 'error', message: errors.join(' ') } }));
+      return html(req, res, 400, entryEditorPage({ ...ctx, entry: { ...current, data }, version: entryVersion(current), unsaved: true, revisions: listRevisions(db, ctx.entry.id), ...editorMedia(ctx, db), notice: { type: 'error', message: errors.join(' ') } }));
     }
-    updateEntry(db, ctx.entry, { data });
+    updateEntry(db, current, { data });
     let slug = ctx.entry.slug;
     if ((form.entry_slug || '').trim()) slug = renameEntry(db, ctx.entry, form.entry_slug);
     redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}/${slug}`);
@@ -1753,8 +1938,9 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
   const entryActions: Array<[string, (db: any, ctx: any, form: any) => string | void, WebhookEvent]> = [
     ['publish', (db, ctx, form) => {
       // datetime-local sends "YYYY-MM-DDTHH:MM" (no zone); the field is labelled UTC.
-      const at = String(form.publish_at || '').trim().replace(/^(\d{4}-\d\d-\d\dT\d\d:\d\d)$/, '$1:00Z');
-      if (at && (!/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d)?(\.\d+)?Z?$/.test(at) || Number.isNaN(new Date(at).getTime()))) return 'Invalid publish date.';
+      // "Publish now" goes live at once, also for an entry that was scheduled.
+      const at = form.when === 'now' ? new Date().toISOString() : parsePublishAt(form.publish_at);
+      if (at === null || (form.when === 'later' && !at)) return 'Choose a date and time.';
       publishEntry(db, ctx.entry.id, { at });
     }, 'entry.publish'],
     ['unpublish', (db, ctx) => unpublishEntry(db, ctx.entry.id), 'entry.unpublish'],
@@ -1763,7 +1949,8 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
     router.post(`/admin/projects/:slug/collections/:cslug/:eslug/${actionName}`, withEntry(async (req, res, params, ctx, db) => {
       const err = fn(db, ctx, await readFormBody(req));
       if (err) return html(req, res, 400, errorPage({ status: 400, message: err }));
-      triggerWebhook(ctx.project, ctx.collection.slug, ctx.entry.slug, webhookEvent);
+      const event = webhookEvent === 'entry.publish' ? publishEvent(ctx.entry, getEntry(db, ctx.collection.id, ctx.entry.slug)) : webhookEvent;
+      if (event) triggerWebhook(ctx.project, ctx.collection.slug, ctx.entry.slug, event);
       redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}/${ctx.entry.slug}`);
     }));
   }
@@ -1775,6 +1962,14 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
       triggerWebhook(ctx.project, ctx.collection.slug, ctx.entry.slug, 'entry.delete');
     }
     redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}`);
+  }));
+
+  router.post('/admin/projects/:slug/collections/:cslug/trash/restore', withCollection(async (req, res, params, ctx, db) => {
+    const entry = restoreEntry(db, ctx.collection, Number((await readFormBody(req)).id) || 0);
+    if (!entry) return html(req, res, 404, errorPage({ status: 404, message: 'This entry is no longer in the trash.' }));
+    const event = entry.status === 'published' ? publishEvent(null, entry) : null;
+    if (event) triggerWebhook(ctx.project, ctx.collection.slug, entry.slug, event);
+    redirect(req, res, `/admin/projects/${ctx.project.slug}/collections/${ctx.collection.slug}/${entry.slug}`);
   }));
 
   router.post('/admin/projects/:slug/collections/:cslug/:eslug/revert', withEntry(async (req, res, params, ctx, db) => {
@@ -2024,9 +2219,10 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
 
   // Whole-project snapshot: single-file dump of schema + every entry, so a
   // project keeps ONE restorable backup instead of thousands of tracked
-  // files. Read-scope key, same shape as the admin export.json.
+  // files. Same shape as the admin export.json.
+  // Write scope: the dump holds drafts and scheduled entries.
   router.get('/api/v1/:project/export', (req, res, params) => {
-    const ctx = apiProject(req, res, params);
+    const ctx = apiProject(req, res, params, { write: true });
     if (!ctx) return;
     json(req, res, 200, exportProject(ctx.db, ctx.project));
   });
@@ -2457,6 +2653,16 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
       return redirect(req, res, '/admin/projects');
     }
 
+    // Content API and MCP requests feed the home page stats. Unknown project
+    // slugs are skipped, so probes cannot grow the table.
+    const call = /^\/(?:api\/v1|(mcp))\/([^/]+)/.exec(pathname);
+    if (call) {
+      res.on('finish', () => {
+        const project = apiProjectBySlug(call[2]);
+        if (project) stats.record(project.slug, call[1] ? 'mcp' : 'api', res.statusCode, performance.now() - req._start);
+      });
+    }
+
     const match = router.match(req.method, pathname);
     if (!match) {
       return html(req, res, 404, errorPage({ status: 404, message: 'Not found.' }));
@@ -2473,11 +2679,15 @@ export function createApp(configOverrides: { baseDir?: string; [key: string]: an
 
   server.coreDb = coreDb;
   server.projectDbs = projectDbs;
+  server.stats = stats;
+  server.goLiveTick = goLiveTick;
   server.appConfig = config;
   server.setupToken = userCount(coreDb) === 0 ? setupToken : null;
 
   server.closeAll = () => {
     counters.stop();
+    stats.stop();
+    clearInterval(goLiveTimer);
     projectDbs.closeAll();
     coreDb.close();
   };
